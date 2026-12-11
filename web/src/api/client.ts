@@ -164,6 +164,8 @@ export const api = {
     request<OfficialOffersResponse>(
       `/api/official/offers?page=${page}&page_size=${pageSize}${filter ? `&filter=${encodeURIComponent(filter)}` : ''}`
     ),
+  getAllOfficialOffers: (maxItems = 10000) =>
+    request<OfficialOffersResponse>(`/api/official/offers/all?max_items=${maxItems}`),
   getOfficialOffersCount: () => request<{ count: number }>('/api/official/offers/count'),
   updateOfficialOffer: (
     offerId: string | number | undefined,

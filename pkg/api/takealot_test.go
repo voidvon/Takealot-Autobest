@@ -85,3 +85,89 @@ func TestResolveTSINRejectsMissingOffer(t *testing.T) {
 		})
 	}
 }
+
+func TestOfficialOfferUnmarshalLeadtimeStock(t *testing.T) {
+	raw := `{
+		"offer_id": 1001,
+		"tsin_id": 2002,
+		"sku": "SKU-1",
+		"selling_price": 299,
+		"leadtime_days": 3,
+		"catalogue_quality_score": "N/A",
+		"leadtime_stock": [
+			{"merchant_warehouse": {"warehouse_id": 9058, "name": "JHB Direct"}, "quantity_available": 12},
+			{"merchant_warehouse": {"warehouse_id": 9059, "name": "CPT Direct"}, "quantity_available": 8}
+		]
+	}`
+	var item OfficialOfferItem
+	if err := json.Unmarshal([]byte(raw), &item); err != nil {
+		t.Fatal(err)
+	}
+	if len(item.LeadtimeStock) != 2 {
+		t.Fatalf("expected 2 leadtime stock entries, got %d", len(item.LeadtimeStock))
+	}
+	if item.LeadtimeStock[0].MerchantWarehouse.WarehouseID != 9058 || item.LeadtimeStock[0].MerchantWarehouse.Name != "JHB Direct" {
+		t.Fatalf("unexpected warehouse metadata: %+v", item.LeadtimeStock[0])
+	}
+	if item.LeadtimeStockTotal != 20 {
+		t.Fatalf("expected LeadtimeStockTotal=20, got %d", item.LeadtimeStockTotal)
+	}
+}
+
+func TestGetAllOfficialOffersPaginationAndDedup(t *testing.T) {
+	client := NewClient("store-token")
+	client.minInterval = time.Nanosecond
+	pagesRequested := 0
+	client.httpClient.Transport = offerTestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v2/offers" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		pagesRequested++
+		page := r.URL.Query().Get("page_number")
+		if r.URL.Query().Get("page_size") != "100" {
+			t.Fatalf("expected page_size=100, got %s", r.URL.Query().Get("page_size"))
+		}
+		switch page {
+		case "1":
+			offers := make([]map[string]any, 0, 100)
+			for i := 1; i <= 100; i++ {
+				offers = append(offers, map[string]any{
+					"offer_id": i,
+					"tsin_id":  1000 + i,
+					"status":   "Not Buyable",
+					"leadtime_stock": []map[string]any{
+						{"merchant_warehouse": map[string]any{"warehouse_id": 9058, "name": "Main"}, "quantity_available": 0},
+					},
+				})
+			}
+			body, _ := json.Marshal(map[string]any{
+				"page_number":   1,
+				"page_size":     100,
+				"total_results": 102,
+				"offers":        offers,
+			})
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+		case "2":
+			// Include duplicate offer_id 100 plus 2 new offers
+			body := `{"page_number":2,"page_size":100,"total_results":102,"offers":[{"offer_id":100,"tsin_id":1100},{"offer_id":101,"tsin_id":1101},{"offer_id":102,"tsin_id":1102}]}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		default:
+			t.Fatalf("unexpected page %s", page)
+			return nil, nil
+		}
+	})
+
+	res, err := client.GetAllOfficialOffers(10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pagesRequested != 2 {
+		t.Fatalf("expected 2 pages fetched, got %d", pagesRequested)
+	}
+	if len(res.Offers) != 102 {
+		t.Fatalf("expected 102 deduplicated offers, got %d", len(res.Offers))
+	}
+	if res.Offers[0].LeadtimeStockTotal != 0 || res.Offers[0].LeadtimeStock[0].MerchantWarehouse.WarehouseID != 9058 {
+		t.Fatalf("unexpected leadtime stock on first offer: %+v", res.Offers[0])
+	}
+}

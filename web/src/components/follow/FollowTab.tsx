@@ -573,7 +573,7 @@ export const FollowTab: React.FC<FollowTabProps> = ({ onNavigateLogs }) => {
                   </Badge>
                 </div>
                 <div className="text-muted-foreground font-mono">
-                  处理完成条目: {batchDetailModal.data?.results?.length || 0}
+                  处理完成条目: {(batchDetailModal.data?.result || batchDetailModal.data?.results || []).length}
                 </div>
               </div>
 
@@ -589,14 +589,14 @@ export const FollowTab: React.FC<FollowTabProps> = ({ onNavigateLogs }) => {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {(!batchDetailModal.data?.results || batchDetailModal.data.results.length === 0) ? (
+                    {(batchDetailModal.data?.result || batchDetailModal.data?.results || []).length === 0 ? (
                       <TableRow>
                         <TableCell colSpan={4} className="py-8 text-center text-muted-foreground">
                           官方队列排队中或暂无结果条目
                         </TableCell>
                       </TableRow>
                     ) : (
-                      batchDetailModal.data.results.map((r, i) => {
+                      (batchDetailModal.data?.result || batchDetailModal.data?.results || []).map((r, i) => {
                         const hasErrors = r.validation_errors && r.validation_errors.length > 0
                         return (
                           <TableRow key={i}>

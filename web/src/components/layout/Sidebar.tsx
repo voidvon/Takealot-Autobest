@@ -62,7 +62,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'catalog',
-      label: '官方商品与库存',
+      label: '商品',
       icon: <PackageCheck className="h-4 w-4 shrink-0" />,
     },
     {

@@ -193,6 +193,7 @@ func (s *Server) routes() {
 
 	// Official Takealot Seller API endpoints
 	s.mux.HandleFunc("/api/official/offers", s.handleOfficialOffers)
+	s.mux.HandleFunc("/api/official/offers/all", s.handleOfficialOffersAll)
 	s.mux.HandleFunc("/api/official/offers/count", s.handleOfficialOffersCount)
 	s.mux.HandleFunc("/api/official/offers/single", s.handleOfficialOfferSingle)
 	s.mux.HandleFunc("/api/official/offers/create", s.handleOfficialOfferCreate)
@@ -1352,12 +1353,42 @@ func (s *Server) handleOfficialOffers(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
 		return
 	}
-	res, err := client.GetOfficialOffers(page, pageSize, filter)
+	res, err := client.WithContext(r.Context()).GetOfficialOffers(page, pageSize, filter)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
 	jsonResponse(w, http.StatusOK, res)
+}
+
+func (s *Server) handleOfficialOffersAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	maxItems, _ := strconv.Atoi(r.URL.Query().Get("max_items"))
+	if maxItems <= 0 || maxItems > 10000 {
+		maxItems = 10000
+	}
+
+	store, client, err := s.getStoreContext(r)
+	if err != nil || client == nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+		return
+	}
+	res, err := client.WithContext(r.Context()).GetAllOfficialOffers(maxItems)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{
+		"page_size":     res.PageSize,
+		"page_number":   res.PageNumber,
+		"total_results": res.TotalResults,
+		"offers":        res.Offers,
+		"store_id":      store.ID,
+		"store_name":    store.Name,
+	})
 }
 
 func (s *Server) handleOfficialOffersCount(w http.ResponseWriter, r *http.Request) {
@@ -2022,7 +2053,7 @@ func (s *Server) handleOfficialOfferBatch(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	res, err := client.CreateOfficialBatch(req.Offers)
+	res, err := client.WithContext(r.Context()).CreateOfficialBatch(req.Offers)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -2066,10 +2097,21 @@ func (s *Server) handleOfficialBatchStatus(w http.ResponseWriter, r *http.Reques
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
 		return
 	}
-	res, err := client.GetOfficialBatch(batchID)
+	res, err := client.WithContext(r.Context()).GetOfficialBatch(batchID)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
+	}
+
+	// Takealot Swagger V2OfferBatch returns singular "result"; normalize both keys
+	// so existing UI views and new callers read batch item outcomes consistently.
+	items := res["result"]
+	if items == nil {
+		items = res["results"]
+	}
+	if items != nil {
+		res["result"] = items
+		res["results"] = items
 	}
 
 	// Update SQLite if db exists
@@ -2080,7 +2122,7 @@ func (s *Server) handleOfficialBatchStatus(w http.ResponseWriter, r *http.Reques
 				status = desc
 			}
 		}
-		summaryBytes, _ := json.Marshal(res["results"])
+		summaryBytes, _ := json.Marshal(items)
 		_ = s.db.UpdateBatchJob(batchID, status, string(summaryBytes))
 	}
 

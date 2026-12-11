@@ -1027,6 +1027,14 @@ type WarehouseStockDetail struct {
 	QuantityAvailable int `json:"quantity_available"`
 }
 
+type LeadtimeStockDetail struct {
+	MerchantWarehouse struct {
+		WarehouseID int    `json:"warehouse_id"`
+		Name        string `json:"name"`
+	} `json:"merchant_warehouse"`
+	QuantityAvailable int `json:"quantity_available"`
+}
+
 type OfficialOfferItem struct {
 	OfferID               int64                  `json:"offer_id"`
 	TSINID                int64                  `json:"tsin_id"`
@@ -1036,6 +1044,8 @@ type OfficialOfferItem struct {
 	SellingPrice          float64                `json:"selling_price"`
 	RRP                   float64                `json:"rrp"`
 	LeadtimeDays          int                    `json:"leadtime_days"`
+	LeadtimeStock         []LeadtimeStockDetail  `json:"leadtime_stock"`
+	LeadtimeStockTotal    int                    `json:"leadtime_stock_total"`
 	Status                string                 `json:"status"`
 	Title                 string                 `json:"title"`
 	OfferURL              string                 `json:"offer_url"`
@@ -1072,6 +1082,13 @@ func (o *OfficialOfferItem) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	o.CatalogueQualityScore = AnyToInt(value.Score)
+	leadtimeTotal := 0
+	for _, entry := range o.LeadtimeStock {
+		if entry.QuantityAvailable > 0 {
+			leadtimeTotal += entry.QuantityAvailable
+		}
+	}
+	o.LeadtimeStockTotal = leadtimeTotal
 	return nil
 }
 
@@ -1107,6 +1124,56 @@ func (c *Client) GetOfficialOffers(page, pageSize int, filter string) (*Official
 		result.Offers[i].ImageLargeURL = GetLargeImageURL(result.Offers[i].ImageURL)
 	}
 	return &result, nil
+}
+
+// GetAllOfficialOffers fetches all pages from GET /v2/offers (100 items/page) so
+// callers can filter and bulk-select across the full catalog (e.g. zero leadtime stock).
+func (c *Client) GetAllOfficialOffers(maxItems int) (*OfficialOffersResponse, error) {
+	if maxItems <= 0 {
+		maxItems = 10000
+	}
+	const pageSize = 100
+	allOffers := make([]OfficialOfferItem, 0, pageSize)
+	seen := make(map[int64]struct{})
+	totalResults := 0
+
+	for page := 1; len(allOffers) < maxItems; page++ {
+		res, err := c.GetOfficialOffers(page, pageSize, "")
+		if err != nil {
+			return nil, fmt.Errorf("获取官方商品第 %d 页失败: %w", page, err)
+		}
+		if res.TotalResults > totalResults {
+			totalResults = res.TotalResults
+		}
+		if len(res.Offers) == 0 {
+			break
+		}
+		for _, item := range res.Offers {
+			if item.OfferID > 0 {
+				if _, exists := seen[item.OfferID]; exists {
+					continue
+				}
+				seen[item.OfferID] = struct{}{}
+			}
+			allOffers = append(allOffers, item)
+			if len(allOffers) >= maxItems {
+				break
+			}
+		}
+		if len(res.Offers) < pageSize || (totalResults > 0 && page*pageSize >= totalResults) {
+			break
+		}
+	}
+
+	if totalResults < len(allOffers) {
+		totalResults = len(allOffers)
+	}
+	return &OfficialOffersResponse{
+		PageSize:     len(allOffers),
+		PageNumber:   1,
+		TotalResults: totalResults,
+		Offers:       allOffers,
+	}, nil
 }
 
 func (c *Client) GetOfficialOffersCount() (int, error) {

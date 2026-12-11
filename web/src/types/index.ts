@@ -31,6 +31,14 @@ export interface WarehouseStockDetail {
   quantity_available: number
 }
 
+export interface LeadtimeStockDetail {
+  merchant_warehouse: {
+    warehouse_id: number
+    name: string
+  }
+  quantity_available: number
+}
+
 export interface OfficialOfferItem {
   offer_id: number
   tsin_id: number
@@ -40,6 +48,8 @@ export interface OfficialOfferItem {
   selling_price: number
   rrp: number
   leadtime_days: number
+  leadtime_stock?: LeadtimeStockDetail[]
+  leadtime_stock_total?: number
   status: string
   title: string
   offer_url: string
@@ -60,6 +70,8 @@ export interface OfficialOffersResponse {
   page_number: number
   total_results: number
   offers: OfficialOfferItem[]
+  store_id?: string
+  store_name?: string
 }
 
 export interface SaleItem {
@@ -265,25 +277,30 @@ export interface BatchJobRecord {
   updated_at: string
 }
 
+export interface BatchStatusItem {
+  offer?: {
+    offer_id: number
+    sku: string
+    selling_price?: number
+    rrp?: number
+    leadtime_days?: number
+    leadtime_stock?: LeadtimeStockDetail[]
+    status?: string
+  }
+  validation_errors?: Array<{
+    code: string
+    message: string
+  }>
+}
+
 export interface BatchStatusResponse {
   batch_id: number | string
   status: {
     id: number
     description: string
   }
-  results: Array<{
-    offer?: {
-      offer_id: number
-      sku: string
-      selling_price: number
-      rrp: number
-      status: string
-    }
-    validation_errors?: Array<{
-      code: string
-      message: string
-    }>
-  }>
+  result?: BatchStatusItem[]
+  results?: BatchStatusItem[]
 }
 
 export interface LeadtimeOrderItem {
