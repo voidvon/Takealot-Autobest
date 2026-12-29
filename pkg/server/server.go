@@ -178,6 +178,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/reprice/status", s.handleRepriceStatus)
 	s.mux.HandleFunc("/api/reprice/history", s.handleRepriceHistory)
 	s.mux.HandleFunc("/api/stores", s.handleStores)
+	s.mux.HandleFunc("/api/stores/detail", s.handleStoreDetail)
 	s.mux.HandleFunc("/api/stores/test", s.handleStoreTest)
 	s.mux.HandleFunc("/api/stores/sync", s.handleStoreSync)
 	s.mux.HandleFunc("/api/follow/upload", s.handleFollowUpload)
@@ -539,9 +540,7 @@ func (s *Server) handleTestAuth(w http.ResponseWriter, r *http.Request) {
 	if res.Success {
 		if seller, err := client.GetSellerInfo(); err == nil && seller != nil && seller.DisplayName != "" {
 			if store != nil {
-				store.Name = seller.DisplayName
-				_ = s.db.SaveStore(*store)
-				storeName = seller.DisplayName
+				_ = s.db.SetSellerName(store.ID, seller.DisplayName)
 			}
 		}
 		s.eng.Log(fmt.Sprintf("🔑 店铺 [%s] %s", storeName, res.Message), "SUCCESS", storeID, storeName)
@@ -2614,123 +2613,6 @@ func (s *Server) handleBookingDelete(w http.ResponseWriter, r *http.Request) {
 // 多店铺管理 (Stores Management Handlers)
 // ----------------------------------------------------
 
-func (s *Server) handleStores(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		if s.db == nil {
-			jsonResponse(w, http.StatusOK, map[string]any{"stores": []any{}})
-			return
-		}
-		stores, err := s.db.GetStores()
-		if err != nil {
-			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-
-		type StoreWithStatus struct {
-			db.Store
-			Status engine.Status `json:"status"`
-		}
-		resList := make([]StoreWithStatus, 0, len(stores))
-		for _, st := range stores {
-			stStatus := s.eng.GetStatus(st.ID)
-			resList = append(resList, StoreWithStatus{
-				Store:  st,
-				Status: stStatus,
-			})
-		}
-		activeID := "default"
-		if len(stores) > 0 {
-			activeID = stores[0].ID
-		}
-		jsonResponse(w, http.StatusOK, map[string]any{
-			"success":         true,
-			"stores":          resList,
-			"active_store_id": activeID,
-		})
-
-	case http.MethodPost:
-		var req db.Store
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		if req.ID == "" {
-			req.ID = fmt.Sprintf("store_%d", time.Now().Unix())
-		}
-		if req.Name == "" {
-			req.Name = "未命名店铺"
-		}
-		if req.Authorization != "" {
-			tempClient := api.NewClient(req.Authorization, req.ProxyURL)
-			if seller, err := tempClient.GetSellerInfo(); err == nil && seller != nil && seller.DisplayName != "" {
-				req.Name = seller.DisplayName
-			}
-		}
-		if err := s.db.SaveStore(req); err != nil {
-			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		s.clientPool.GetOrCreate(req.ID, req.Authorization, req.ProxyURL)
-		s.eng.Log(fmt.Sprintf("🏪 成功添加新店铺: [%s] (ID: %s)", req.Name, req.ID), "SUCCESS", req.ID, req.Name)
-		jsonResponse(w, http.StatusOK, map[string]any{
-			"success": true,
-			"message": "店铺添加成功",
-			"store":   req,
-		})
-
-	case http.MethodPut:
-		var req db.Store
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		if req.ID == "" {
-			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺 ID 不能为空"})
-			return
-		}
-		if err := s.db.SaveStore(req); err != nil {
-			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		s.clientPool.GetOrCreate(req.ID, req.Authorization, req.ProxyURL)
-		s.eng.Log(fmt.Sprintf("🏪 店铺 [%s] 配置已更新", req.Name), "INFO", req.ID, req.Name)
-		jsonResponse(w, http.StatusOK, map[string]any{
-			"success": true,
-			"message": "店铺更新成功",
-			"store":   req,
-		})
-
-	case http.MethodDelete:
-		id := r.URL.Query().Get("id")
-		if id == "" {
-			var body struct {
-				ID string `json:"id"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			id = body.ID
-		}
-		if id == "" {
-			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "未提供要删除的店铺 ID"})
-			return
-		}
-		s.eng.StopReprice(id)
-		if err := s.db.DeleteStore(id); err != nil {
-			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		s.clientPool.Remove(id)
-		s.eng.Log(fmt.Sprintf("🗑️ 已删除店铺 (ID: %s)", id), "WARN", id)
-		jsonResponse(w, http.StatusOK, map[string]any{
-			"success": true,
-			"message": "店铺已删除",
-		})
-
-	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
 func (s *Server) handleStoreTest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -2765,22 +2647,31 @@ func (s *Server) handleStoreTest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStoreSync(w http.ResponseWriter, r *http.Request) {
-	store, client, err := s.getStoreContext(r)
-	if err != nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	store := s.requestedStore(w, r)
+	if store == nil {
+		return
+	}
+	if strings.TrimSpace(store.Authorization) == "" {
+		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "请先配置店铺 API 授权"})
+		return
+	}
+	client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
 	seller, err := client.GetSellerInfo()
 	if err != nil || seller == nil || seller.DisplayName == "" {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "无法从 Takealot 获取店铺信息，请检查授权凭证"})
 		return
 	}
-	oldName := store.Name
-	store.Name = seller.DisplayName
-	_ = s.db.SaveStore(*store)
-	s.eng.Log(fmt.Sprintf("🔄 店铺名称已从 [%s] 同步更新为 [%s]", oldName, store.Name), "SUCCESS", store.ID, store.Name)
+	if err := s.db.SetSellerName(store.ID, seller.DisplayName); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "无法保存官方店铺名称"})
+		return
+	}
+	s.eng.Log(fmt.Sprintf("🔄 店铺 [%s] 已同步官方名称 [%s]", store.Name, seller.DisplayName), "SUCCESS", store.ID, store.Name)
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"success": true,
-		"name":    store.Name,
+		"name":    seller.DisplayName,
 	})
 }

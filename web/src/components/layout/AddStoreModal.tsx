@@ -1,248 +1,146 @@
-import React, { useState, useEffect } from 'react'
+import { useState, type FormEvent } from 'react'
+import { ExternalLink } from 'lucide-react'
 import { api } from '../../api/client'
-import type { Store } from '../../types'
+import type { StoreSummary } from '../../types'
 import { Dialog, DialogFooter } from '../ui/dialog'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
-import { toast } from '../ui/use-toast'
-import { ExternalLink, CheckCircle2, AlertCircle } from 'lucide-react'
 
 interface AddStoreModalProps {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  onSuccess: (newStore: Store) => void
+  store?: StoreSummary
+  onClose: () => void
+  onSuccess: (store: StoreSummary) => void
 }
 
-export const AddStoreModal: React.FC<AddStoreModalProps> = ({
-  open,
-  onOpenChange,
-  onSuccess,
-}) => {
-  const [storeForm, setStoreForm] = useState<Partial<Store>>({
-    id: '',
-    name: '',
-    authorization: '',
-    proxy_url: '',
-    is_active: true,
-    price_decrease_step: 1,
-    price_increase_step: 1,
-    rrp_percentage: 120,
-    interval_minutes: 5,
-    bulk_stock: 1,
-    max_fetch_offers: 1000,
-    min_price_ratio: 2.0,
-  })
+// Mounted only while open. Existing credentials never need to be fetched here.
+export function AddStoreModal({ store, onClose, onSuccess }: AddStoreModalProps) {
+  const [name, setName] = useState(store?.name ?? '')
+  const [group, setGroup] = useState(store?.group ?? '')
+  const [authorization, setAuthorization] = useState('')
+  const [proxy, setProxy] = useState('')
+  const [error, setError] = useState('')
+  const [sellerName, setSellerName] = useState<string | null>(null)
+  const [pricing, setPricing] = useState({ price_decrease_step: 1, price_increase_step: 1, interval_minutes: 5 })
+  const [testing, setTesting] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const busy = saving || testing
+  const running = store?.status.is_running
 
-  const [testingToken, setTestingToken] = useState(false)
-  const [testResult, setTestResult] = useState<{
-    success: boolean
-    message: string
-    display_name?: string
-    total_offers?: number
-  } | null>(null)
-  const [savingStore, setSavingStore] = useState(false)
-
-  useEffect(() => {
-    if (open) {
-      setStoreForm({
-        id: `store_${Date.now()}`,
-        name: '',
-        authorization: '',
-        proxy_url: '',
-        is_active: true,
-        price_decrease_step: 1,
-        price_increase_step: 1,
-        rrp_percentage: 120,
-        interval_minutes: 5,
-        bulk_stock: 1,
-        max_fetch_offers: 1000,
-        min_price_ratio: 2.0,
-      })
-      setTestResult(null)
-    }
-  }, [open])
-
-  const handleTestToken = async () => {
-    if (!storeForm.authorization) {
-      toast.warning('请先输入 Authorization 凭据')
-      return
-    }
-    setTestingToken(true)
-    setTestResult(null)
+  async function testAPI() {
+    setTesting(true)
+    setError('')
+    setSellerName(null)
     try {
-      const res = await api.testStore(storeForm.authorization, storeForm.proxy_url)
-      setTestResult(res)
-      if (res.success && res.display_name && !storeForm.name) {
-        setStoreForm((prev) => ({ ...prev, name: res.display_name }))
+      const res = await api.testStore(authorization.trim(), proxy.trim())
+      if (res.success) {
+        setSellerName(res.display_name || '')
+      } else {
+        setError(res.message || '授权验证失败')
       }
-    } catch (err: any) {
-      setTestResult({
-        success: false,
-        message: err.message,
-      })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '授权验证失败')
     } finally {
-      setTestingToken(false)
+      setTesting(false)
     }
   }
 
-  const handleSaveNewStore = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!storeForm.authorization) {
-      toast.warning('店铺 Authorization 为必填项')
+  async function save(event: FormEvent) {
+    event.preventDefault()
+    if (busy) return
+    if (!name.trim()) {
+      setError('请填写店铺别名')
       return
     }
-    setSavingStore(true)
+    setError('')
+    setSaving(true)
+    const fields = {
+      name: name.trim(),
+      group: group.trim(),
+      ...(authorization.trim() && !running ? { authorization: authorization.trim() } : {}),
+    }
     try {
-      const res = await api.createStore(storeForm)
-      if (res.success) {
-        toast.success('店铺添加成功！', `已成功接入店铺: ${res.store.name}`)
-        onOpenChange(false)
-        onSuccess(res.store)
-      }
-    } catch (err: any) {
-      toast.error('添加店铺失败', err.message)
-    } finally {
-      setSavingStore(false)
+      const result = store
+        ? await api.updateStore({ id: store.id, ...fields })
+        : await api.createStore({ ...fields, ...pricing, proxy_url: proxy.trim(), seller_name: sellerName ?? '' })
+      onSuccess(result.store)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存失败，请重试')
+      setSaving(false)
     }
   }
 
   return (
     <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title="添加 Takealot 卖家店铺"
-      description="填写店铺授权凭据以接入多店铺自动化管理，系统支持自动校验并获取官方店铺名称。"
-      maxWidth="lg"
+      open
+      onOpenChange={open => { if (!open && !saving) onClose() }}
+      title={store ? '配置店铺' : '新建 Takealot'}
+      description={store ? '跟价参数和代理可在工作台的店铺设置中修改。' : '填写别名即可创建，卖家 API 可稍后配置。新店默认停止跟价。'}
+      maxWidth="md"
     >
-      <form onSubmit={handleSaveNewStore} className="space-y-4 pt-2">
-        <div className="space-y-1.5">
-          <label className="text-xs font-semibold text-foreground flex items-center justify-between">
-            <span>店铺授权凭据 (Authorization) *</span>
-            <a
-              href="https://sellers.takealot.com"
-              target="_blank"
-              rel="noreferrer"
-              className="text-primary hover:underline text-[11px] flex items-center gap-1 font-normal"
-            >
-              <span>前往卖家中心</span>
-              <ExternalLink className="h-3 w-3" />
-            </a>
+      <form onChange={() => setError('')} onSubmit={save} className="space-y-4 max-h-[70vh] overflow-y-auto p-1">
+        <fieldset disabled={busy} className="space-y-4 text-sm">
+          <label className="block space-y-1.5">
+            <span className="font-medium">店铺别名</span>
+            <Input required autoFocus value={name} maxLength={Math.max(42, store?.name.length ?? 0)}
+              onChange={e => setName(e.target.value)} placeholder="如 Cape Town 家居店" />
           </label>
-          <Input
-            required
-            value={storeForm.authorization || ''}
-            onChange={(e) => setStoreForm({ ...storeForm, authorization: e.target.value })}
-            placeholder="Key 389bxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-            className="font-mono text-xs"
-          />
-        </div>
-
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={handleTestToken}
-            loading={testingToken}
-            className="text-xs h-8"
-          >
-            验证连通性并自动获取店铺名
-          </Button>
-          {testResult && (
-            <span
-              className={`text-xs flex items-center gap-1 ${
-                testResult.success ? 'text-emerald-600' : 'text-destructive'
-              }`}
-            >
-              {testResult.success ? (
-                <CheckCircle2 className="h-3.5 w-3.5" />
-              ) : (
-                <AlertCircle className="h-3.5 w-3.5" />
+          <label className="block space-y-1.5">
+            <span className="font-medium">分组<span className="text-muted-foreground">（可选）</span></span>
+            <Input maxLength={30} value={group} onChange={e => setGroup(e.target.value)} placeholder="如 家居" />
+          </label>
+          <div className="space-y-1.5">
+            <div className="flex justify-between items-center">
+              <label htmlFor="store-api" className="font-medium">卖家 API 授权<span className="text-muted-foreground">（可选）</span></label>
+              <a href="https://sellers.takealot.com" target="_blank" rel="noreferrer"
+                className="inline-flex items-center gap-1 text-primary text-xs hover:underline">
+                卖家中心 <ExternalLink className="size-3" />
+              </a>
+            </div>
+            <Input id="store-api" type="password" autoComplete="new-password" disabled={running}
+              placeholder={store?.api_configured ? '已配置，留空保留原授权' : '稍后配置，或输入 Key …'}
+              value={authorization} onChange={e => { setAuthorization(e.target.value); setSellerName(null) }} />
+            {running && <p className="text-xs text-muted-foreground">请停止该店跟价后再更换授权。</p>}
+          </div>
+          {!store && (
+            <>
+              <details className="text-xs">
+                <summary className="cursor-pointer font-medium text-muted-foreground">高级设置（代理与跟价参数）</summary>
+                <label className="block space-y-1.5 mt-3">
+                  <span>独立代理（可选）</span>
+                  <Input value={proxy} autoComplete="off" placeholder="留空使用本机网络"
+                    onChange={e => { setProxy(e.target.value); setSellerName(null) }} />
+                </label>
+                <div className="mt-3 grid grid-cols-3 gap-2">
+                  {([
+                    ['price_decrease_step', '降价步长 (R)'],
+                    ['price_increase_step', '提价步长 (R)'],
+                    ['interval_minutes', '巡检周期 (分)'],
+                  ] as const).map(([key, label]) => (
+                    <label key={key} className="space-y-1.5">
+                      <span>{label}</span>
+                      <Input type="number" min="1" value={pricing[key]}
+                        onChange={e => setPricing({ ...pricing, [key]: Number(e.target.value) || 1 })} />
+                    </label>
+                  ))}
+                </div>
+              </details>
+              {authorization.trim() && (
+                <div className="flex items-center gap-2">
+                  <Button type="button" size="sm" variant="outline" loading={testing} onClick={testAPI}>验证授权</Button>
+                  {sellerName !== null && (
+                    <span role="status" className="text-xs text-emerald-600">
+                      验证通过{sellerName && ` · ${sellerName}`}
+                    </span>
+                  )}
+                </div>
               )}
-              <span>{testResult.message}</span>
-            </span>
+            </>
           )}
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div className="space-y-1.5">
-            <label className="text-xs font-semibold text-foreground">
-              店铺显示名称 *
-            </label>
-            <Input
-              required
-              value={storeForm.name || ''}
-              onChange={(e) => setStoreForm({ ...storeForm, name: e.target.value })}
-              placeholder="例如: 约堡旗舰店"
-              className="text-xs"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label className="text-xs font-semibold text-foreground">
-              店铺独立代理 Proxy (可选)
-            </label>
-            <Input
-              value={storeForm.proxy_url || ''}
-              onChange={(e) => setStoreForm({ ...storeForm, proxy_url: e.target.value })}
-              placeholder="http://127.0.0.1:7890"
-              className="font-mono text-xs"
-            />
-            <p className="text-[10px] text-muted-foreground">留空则走本机直连网络</p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-3 gap-3 pt-2">
-          <div className="space-y-1">
-            <label className="text-[11px] text-muted-foreground">降价步长 (R)</label>
-            <Input
-              type="number"
-              min="1"
-              value={storeForm.price_decrease_step || 1}
-              onChange={(e) =>
-                setStoreForm({ ...storeForm, price_decrease_step: parseInt(e.target.value) || 1 })
-              }
-              className="text-xs font-mono h-8"
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="text-[11px] text-muted-foreground">提价步长 (R)</label>
-            <Input
-              type="number"
-              min="1"
-              value={storeForm.price_increase_step || 1}
-              onChange={(e) =>
-                setStoreForm({ ...storeForm, price_increase_step: parseInt(e.target.value) || 1 })
-              }
-              className="text-xs font-mono h-8"
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="text-[11px] text-muted-foreground">巡检周期 (分钟)</label>
-            <Input
-              type="number"
-              min="1"
-              value={storeForm.interval_minutes || 5}
-              onChange={(e) =>
-                setStoreForm({ ...storeForm, interval_minutes: parseInt(e.target.value) || 5 })
-              }
-              className="text-xs font-mono h-8"
-            />
-          </div>
-        </div>
-
-        <DialogFooter className="pt-3">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => onOpenChange(false)}
-            className="text-xs"
-          >
-            取消
-          </Button>
-          <Button type="submit" loading={savingStore} className="text-xs">
-            确认添加
-          </Button>
+        </fieldset>
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        <DialogFooter className="gap-2 pt-1">
+          <Button type="button" variant="outline" onClick={onClose} disabled={saving}>取消</Button>
+          <Button type="submit" loading={saving} disabled={testing}>{store ? '保存配置' : '创建并返回列表'}</Button>
         </DialogFooter>
       </form>
     </Dialog>

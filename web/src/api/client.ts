@@ -1,6 +1,7 @@
 import type {
   SystemConfig,
   Store,
+  StoreSummary,
   OfferViewModel,
   EngineStatus,
   LogEntry,
@@ -18,7 +19,7 @@ import type {
   UpdateProgress,
 } from '../types'
 
-let currentStoreId = localStorage.getItem('takealot_active_store_id') || ''
+let currentStoreId = ''
 
 export function getActiveStoreId(): string {
   return currentStoreId
@@ -26,17 +27,12 @@ export function getActiveStoreId(): string {
 
 export function setActiveStoreId(id: string) {
   currentStoreId = id
-  if (id) {
-    localStorage.setItem('takealot_active_store_id', id)
-  } else {
-    localStorage.removeItem('takealot_active_store_id')
-  }
 }
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
+async function request<T>(url: string, options?: RequestInit, storeId = currentStoreId): Promise<T> {
   const customHeaders: Record<string, string> = {}
-  if (currentStoreId) {
-    customHeaders['X-Store-Id'] = currentStoreId
+  if (storeId) {
+    customHeaders['X-Store-Id'] = storeId
   }
 
   const res = await fetch(url, {
@@ -63,27 +59,30 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   // Store Management
-  getStores: () => request<{ success: boolean; stores: Store[]; active_store_id: string }>('/api/stores'),
+  getStores: (signal?: AbortSignal) =>
+    request<{ success: boolean; stores: StoreSummary[] }>('/api/stores', { signal }, ''),
+  getStoreDetail: (id: string, signal?: AbortSignal) =>
+    request<{ success: boolean; store: Store }>('/api/stores/detail', { signal }, id),
   createStore: (store: Partial<Store>) =>
-    request<{ success: boolean; store: Store; message?: string }>('/api/stores', {
+    request<{ success: boolean; store: StoreSummary }>('/api/stores', {
       method: 'POST',
       body: JSON.stringify(store),
-    }),
-  updateStore: (store: Partial<Store>) =>
-    request<{ success: boolean; store: Store; message?: string }>('/api/stores', {
+    }, ''),
+  updateStore: (store: Partial<Store> & { id: string }) =>
+    request<{ success: boolean; store: StoreSummary }>('/api/stores', {
       method: 'PUT',
       body: JSON.stringify(store),
-    }),
+    }, store.id),
   deleteStore: (id: string) =>
     request<{ success: boolean; message?: string }>(`/api/stores?id=${encodeURIComponent(id)}`, {
       method: 'DELETE',
-    }),
+    }, id),
   testStore: (authorization: string, proxyUrl?: string) =>
     request<{ success: boolean; message: string; display_name?: string; total_offers?: number }>('/api/stores/test', {
       method: 'POST',
       body: JSON.stringify({ authorization, proxy_url: proxyUrl }),
-    }),
-  syncStoreName: () => request<{ success: boolean; name: string }>('/api/stores/sync', { method: 'POST' }),
+    }, ''),
+  syncStoreName: (id: string) => request<{ success: boolean; name: string }>('/api/stores/sync', { method: 'POST' }, id),
   startAllReprice: () => request<{ success: boolean; results: string[] }>('/api/reprice/start_all', { method: 'POST' }),
   stopAllReprice: () => request<{ success: boolean; results: string[] }>('/api/reprice/stop_all', { method: 'POST' }),
 

@@ -165,6 +165,13 @@ func (e *Engine) StartReprice(storeID string) (bool, string) {
 		return false, "未登录、VIP 已失效或无法在线验证，请检查会员账号"
 	}
 
+	if e.db != nil {
+		store, err := e.db.GetStore(storeID)
+		if err != nil || strings.TrimSpace(store.Authorization) == "" {
+			return false, "请先配置店铺 API 授权"
+		}
+	}
+
 	w := e.getOrCreateWorker(storeID)
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -229,7 +236,7 @@ func (e *Engine) StartAll() []string {
 		return []string{"未登录、VIP 已失效或无法在线验证，请检查会员账号"}
 	}
 
-	var results []string
+	results := []string{}
 	if e.db == nil {
 		return results
 	}
@@ -238,7 +245,7 @@ func (e *Engine) StartAll() []string {
 		return results
 	}
 	for _, st := range stores {
-		if st.IsActive {
+		if st.IsActive && strings.TrimSpace(st.Authorization) != "" {
 			ok, msg := e.StartReprice(st.ID)
 			if ok {
 				results = append(results, fmt.Sprintf("[%s]: %s", st.Name, msg))
@@ -249,7 +256,7 @@ func (e *Engine) StartAll() []string {
 }
 
 func (e *Engine) StopAll() []string {
-	var results []string
+	results := []string{}
 	if e.db == nil {
 		return results
 	}
@@ -271,7 +278,7 @@ func (e *Engine) StopAll() []string {
 }
 
 func (e *Engine) PauseAll() []string {
-	var results []string
+	results := []string{}
 	if e.db == nil {
 		return results
 	}
@@ -367,6 +374,25 @@ func (e *Engine) GetAllStatus() Status {
 		LastRunTime:      lastStr,
 		NextRunTime:      nextStr,
 	}
+}
+
+// RepriceState reads existing workers without allocating one or loading
+// store credentials just to render the management list.
+type RepriceState struct {
+	IsRunning bool `json:"is_running"`
+	IsPaused  bool `json:"is_paused"`
+}
+
+func (e *Engine) RepriceState(storeID string) RepriceState {
+	e.workerMu.RLock()
+	w := e.workers[storeID]
+	e.workerMu.RUnlock()
+	if w == nil {
+		return RepriceState{}
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return RepriceState{IsRunning: w.isRunning, IsPaused: w.isPaused}
 }
 
 func (e *Engine) GetStatus(storeID string) Status {
@@ -503,11 +529,9 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 	rrpRatio := store.RRPPercentage / 100.0
 
 	// 缓存店铺在线名称
-	if w.storeName == "默认店铺" || w.storeName == "" {
+	if store.SellerName == "" && (store.Name == "默认店铺" || store.Name == "") {
 		if seller, err := apiClient.GetSellerInfo(); err == nil && seller != nil && seller.DisplayName != "" {
-			w.storeName = seller.DisplayName
-			store.Name = seller.DisplayName
-			_ = e.db.SaveStore(*store)
+			_ = e.db.SetSellerName(store.ID, seller.DisplayName)
 		}
 	}
 

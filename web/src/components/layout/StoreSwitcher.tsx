@@ -1,5 +1,5 @@
 import React from 'react'
-import type { Store } from '../../types'
+import type { StoreSummary } from '../../types'
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -14,7 +14,7 @@ import { Badge } from '../ui/badge'
 import { Store as StoreIcon, ChevronsUpDown, Check, Plus, Play, Square, Globe } from 'lucide-react'
 
 interface StoreSwitcherProps {
-  stores: Store[]
+  stores: StoreSummary[]
   currentStoreId: string
   onSelectStore: (storeId: string) => void
   onOpenAddStore: () => void
@@ -31,9 +31,8 @@ export const StoreSwitcher: React.FC<StoreSwitcherProps> = ({
   onStopAllReprice,
 }) => {
   const isAll = currentStoreId === 'all'
-  const currentStore = stores.find((s) => s.id === currentStoreId) || (isAll ? null : stores[0])
-  const anyRunning = stores.some((s) => s.status?.is_running)
-  const runningCount = stores.filter((s) => s.status?.is_running).length
+  const currentStore = stores.find((s) => s.id === currentStoreId)
+  const runningCount = stores.filter(s => s.status.is_running && !s.status.is_paused).length
 
   return (
     <DropdownMenu>
@@ -55,7 +54,7 @@ export const StoreSwitcher: React.FC<StoreSwitcherProps> = ({
               {isAll ? `全部店铺 (${stores.length})` : (currentStore ? currentStore.name : '选择店铺')}
             </span>
           </div>
-          {(isAll ? anyRunning : !!currentStore) && (
+          {(isAll ? runningCount > 0 : currentStore?.status.is_running && !currentStore.status.is_paused) && (
             <span className="flex h-2 w-2 shrink-0 rounded-full bg-emerald-500 ring-2 ring-emerald-500/20" />
           )}
           <ChevronsUpDown className="ml-auto h-3.5 w-3.5 shrink-0 opacity-50" />

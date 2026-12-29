@@ -1,4 +1,5 @@
 import React from 'react'
+import { workspaceHash } from '../../lib/routes'
 import { cn } from '../../lib/utils'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
@@ -19,6 +20,7 @@ import {
 export type TabId = 'dashboard' | 'repricer' | 'catalog' | 'sales' | 'follow' | 'settings'
 
 interface SidebarProps {
+  currentStoreId: string
   activeTab: TabId
   onSelectTab: (tab: TabId) => void
   repricingAlertCount?: number
@@ -29,6 +31,7 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
+  currentStoreId,
   activeTab,
   onSelectTab,
   repricingAlertCount = 0,
@@ -96,7 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               return (
                 <a
                   key={item.id}
-                  href={`#/${item.id}`}
+                  href={workspaceHash(currentStoreId, item.id)}
                   onClick={(e) => {
                     // 若按住 Cmd/Ctrl 键点击则允许在新标签页打开
                     if (!e.metaKey && !e.ctrlKey) {

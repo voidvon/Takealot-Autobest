@@ -11,26 +11,19 @@ import { toast } from '../ui/use-toast'
 import {
   Key,
   Sliders,
-  ShieldCheck,
   Save,
-  Info,
-  Server,
-  Zap,
   Plus,
   Trash2,
   Edit2,
   Store as StoreIcon,
   RefreshCw,
-  Globe,
-  Radio,
   Rocket,
 } from 'lucide-react'
 
 interface SettingsTabProps {
-  stores: Store[]
-  currentStoreId: string
+  currentStore?: Store
+  storeCount: number
   onRefreshStores: () => Promise<void>
-  onSelectStore: (storeId: string) => void
   onOpenAddStore?: () => void
   version?: string
   updateInfo?: import('../../types').UpdateInfo | null
@@ -39,10 +32,9 @@ interface SettingsTabProps {
 }
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
-  stores,
-  currentStoreId,
+  currentStore,
+  storeCount,
   onRefreshStores,
-  onSelectStore,
   onOpenAddStore,
   version,
   updateInfo,
@@ -98,8 +90,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   })
   const [savingActive, setSavingActive] = useState(false)
 
-  const currentStore = stores.find((s) => s.id === currentStoreId) || stores[0]
-
   useEffect(() => {
     if (currentStore) {
       setActiveForm({
@@ -114,7 +104,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         targets: {},
       })
     }
-  }, [currentStore?.id, currentStore?.authorization, currentStore?.min_price_ratio])
+  }, [currentStore])
 
   const openAddModal = () => {
     if (onOpenAddStore) {
@@ -146,7 +136,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     if (!editingStore) return
     setSavingStore(true)
     try {
-      const res = await api.updateStore(storeForm)
+      const res = await api.updateStore({ ...storeForm, id: editingStore.id })
       if (res.success) {
         setIsEditOpen(false)
         await onRefreshStores()
@@ -160,7 +150,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   }
 
   const handleDeleteStore = async (store: Store) => {
-    if (stores.length <= 1) {
+    if (storeCount <= 1) {
       toast.warning('无法删除', '系统中至少保留一个店铺，无法删除最后一个店铺！')
       return
     }
@@ -172,12 +162,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       if (res.success) {
         await onRefreshStores()
         toast.success('店铺已成功删除', store.name)
-        if (currentStoreId === store.id) {
-          const remaining = stores.filter((s) => s.id !== store.id)
-          if (remaining.length > 0) {
-            onSelectStore(remaining[0].id)
-          }
-        }
+        window.location.hash = '#/'
       }
     } catch (err: any) {
       toast.error('删除店铺失败', err.message)
@@ -203,7 +188,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const handleSyncStoreName = async (store: Store) => {
     setSyncingStoreId(store.id)
     try {
-      const res = await api.syncStoreName()
+      const res = await api.syncStoreName(store.id)
       if (res.success) {
         await onRefreshStores()
         toast.success('官方店铺名已同步', res.name)
@@ -219,7 +204,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     try {
       await api.updateStore({ id: store.id, is_active: isActive })
       await onRefreshStores()
-      toast.info(`店铺 [${store.name}] 已${isActive ? '开启监控' : '停用'}`)
+      toast.info(`店铺 [${store.name}] 已${isActive ? '加入' : '退出'}批量巡检`)
     } catch (err: any) {
       toast.error('更新店铺状态失败', err.message)
     }
@@ -248,10 +233,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">
-            多店铺管理与系统参数设置 (Multi-Store Settings)
+            {currentStore ? '店铺设置与授权' : '全局设置'}
           </h2>
           <p className="text-xs text-muted-foreground mt-1">
-            在单一后台统一管理多个 Takealot 卖家店铺，各店铺授权、改价底价规则与巡检调度完全物理隔离。
+            {currentStore ? '管理当前店铺的 API 授权、独立代理与跟价规则。' : '请从管理中心进入单店工作台以修改店铺参数。'}
           </p>
         </div>
         <Button onClick={openAddModal} className="gap-2 shadow-xs shrink-0 h-9 text-xs">
@@ -260,163 +245,38 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </Button>
       </div>
 
-      {/* 1. 多店铺中心卡片 */}
-      <Card className="border-border shadow-xs">
-        <CardHeader className="pb-3 border-b border-border/60">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <StoreIcon className="h-4 w-4 text-primary" />
-              <CardTitle className="text-base font-semibold">
-                店铺中心 ({stores.length})
+      {currentStore && (
+        <Card>
+          <CardHeader className="border-b">
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <StoreIcon className="size-4 text-primary" />{currentStore.name}
               </CardTitle>
+              <Button variant="ghost" size="sm" onClick={onRefreshStores}><RefreshCw />刷新配置</Button>
             </div>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => onRefreshStores()}
-              className="h-7 text-xs gap-1.5"
-            >
-              <RefreshCw className="h-3 w-3" />
-              <span>刷新店铺列表</span>
-            </Button>
-          </div>
-          <CardDescription className="text-xs">
-            系统支持同时接入任意数量的 Takealot 店铺，可通过专属代理 IP 防风控关联。
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="p-4 sm:p-6 space-y-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {stores.map((store) => {
-              const isCurrent = store.id === (currentStore?.id || '')
-              const isTesting = testingStoreId === store.id
-              const isSyncing = syncingStoreId === store.id
-
-              return (
-                <div
-                  key={store.id}
-                  className={`relative flex flex-col justify-between rounded-xl border p-4 transition-all duration-200 ${
-                    isCurrent
-                      ? 'border-primary/60 bg-primary/5 shadow-xs ring-1 ring-primary/20'
-                      : 'border-border bg-card hover:border-border/80 hover:shadow-xs'
-                  }`}
-                >
-                  <div className="space-y-3">
-                    {/* Top Row: Store Name & Status Badges */}
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <h3 className="font-semibold text-sm text-foreground truncate">
-                            {store.name}
-                          </h3>
-                          {isCurrent && (
-                            <Badge variant="default" className="text-[10px] h-4.5 px-1.5">
-                              当前操作中
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 mt-0.5 text-[11px] text-muted-foreground font-mono">
-                          <span>ID: {store.id}</span>
-                          <span>•</span>
-                          <span>{store.interval_minutes}分钟轮询</span>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="text-[11px] text-muted-foreground">巡检:</span>
-                        <Switch
-                          checked={store.is_active}
-                          onCheckedChange={(val) => handleToggleStoreActive(store, val)}
-                        />
-                      </div>
-                    </div>
-
-                    {/* Parameters Details */}
-                    <div className="grid grid-cols-4 gap-2 py-2 px-2.5 rounded-lg bg-muted/50 text-[11px]">
-                      <div>
-                        <span className="text-muted-foreground block text-[10px]">降/提步长</span>
-                        <span className="font-semibold font-mono text-foreground">
-                          R{store.price_decrease_step} / R{store.price_increase_step}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-muted-foreground block text-[10px]">建议零售价</span>
-                        <span className="font-semibold font-mono text-foreground">
-                          {store.rrp_percentage}%
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-muted-foreground block text-[10px]">底价折算</span>
-                        <span className="font-semibold font-mono text-foreground">
-                          {store.min_price_ratio || 2.0}倍
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-muted-foreground block text-[10px]">代理隔离</span>
-                        <span className="font-mono text-foreground truncate block">
-                          {store.proxy_url ? '独立代理' : '直连'}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Proxy display if present */}
-                    {store.proxy_url && (
-                      <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground truncate">
-                        <Globe className="h-3 w-3 text-primary shrink-0" />
-                        <span className="truncate font-mono">{store.proxy_url}</span>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Card Bottom Actions */}
-                  <div className="flex items-center justify-between pt-3 mt-3 border-t border-border/50 gap-2">
-                    <div className="flex items-center gap-1">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleTestExistingStore(store)}
-                        disabled={isTesting}
-                        className="h-7 text-[11px] px-2"
-                      >
-                        {isTesting ? <RefreshCw className="h-3 w-3 animate-spin" /> : '连通测试'}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => openEditModal(store)}
-                        className="h-7 text-[11px] px-2 text-muted-foreground hover:text-foreground"
-                      >
-                        <Edit2 className="h-3 w-3 mr-1" />
-                        编辑
-                      </Button>
-                      {stores.length > 1 && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleDeleteStore(store)}
-                          className="h-7 text-[11px] px-2 text-destructive hover:bg-destructive/10"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </Button>
-                      )}
-                    </div>
-
-                    {!isCurrent && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => onSelectStore(store.id)}
-                        className="h-7 text-[11px] px-2.5"
-                      >
-                        切换至该店
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        </CardContent>
-      </Card>
+            <CardDescription>
+              {currentStore.group || '未分组'} · {currentStore.proxy_url ? '独立代理' : '直连'}
+              {currentStore.seller_name && ` · 官方名称 ${currentStore.seller_name}`}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 pt-4">
+            <label className="flex items-center gap-2 text-xs">
+              参与批量巡检
+              <Switch checked={currentStore.is_active}
+                onCheckedChange={val => handleToggleStoreActive(currentStore, val)} />
+            </label>
+            <div className="flex items-center gap-2">
+              <Button variant="outline" size="sm" onClick={() => handleTestExistingStore(currentStore)}
+                disabled={!currentStore.authorization} loading={testingStoreId === currentStore.id}>连通测试</Button>
+              <Button variant="ghost" size="sm" onClick={() => openEditModal(currentStore)}><Edit2 />编辑</Button>
+              {storeCount > 1 && (
+                <Button variant="ghost" size="sm" onClick={() => handleDeleteStore(currentStore)}
+                  className="text-destructive"><Trash2 />删除</Button>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {/* 2. 当前选中店铺独立参数与授权设置 */}
       {currentStore && (
@@ -452,7 +312,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     variant="ghost"
                     size="sm"
                     onClick={() => handleSyncStoreName(currentStore)}
-                    disabled={syncingStoreId === currentStore.id}
+                    disabled={!currentStore.authorization || syncingStoreId === currentStore.id}
                     className="h-6 text-[11px] text-primary gap-1"
                   >
                     <RefreshCw className={`h-3 w-3 ${syncingStoreId === currentStore.id ? 'animate-spin' : ''}`} />
@@ -692,7 +552,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               店铺授权凭据 (Authorization)
             </label>
             <Input
-              required
+              type="password"
               value={storeForm.authorization || ''}
               onChange={(e) => setStoreForm({ ...storeForm, authorization: e.target.value })}
               className="font-mono text-xs"
@@ -704,6 +564,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               独立代理 Proxy URL
             </label>
             <Input
+              type="password"
               value={storeForm.proxy_url || ''}
               onChange={(e) => setStoreForm({ ...storeForm, proxy_url: e.target.value })}
               placeholder="http://user:pass@ip:port 或 socks5://..."

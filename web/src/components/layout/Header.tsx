@@ -1,10 +1,10 @@
-import type { EngineStatus, Store } from '../../types'
+import type { EngineStatus, StoreSummary } from '../../types'
 import { StoreSwitcher } from './StoreSwitcher'
 import { WindowControls } from './WindowControls'
 import { WindowsControls } from './WindowsControls'
 import { Button } from '../ui/button'
 import { Badge } from '../ui/badge'
-import { Play, Pause, Square, Sparkles } from 'lucide-react'
+import { ArrowLeft, Play, Pause, Square, Sparkles } from 'lucide-react'
 import { formatMinutesSeconds } from '../../lib/countdown'
 
 interface HeaderProps {
@@ -14,7 +14,7 @@ interface HeaderProps {
   onPauseReprice: () => void
   onStopReprice: () => void
   loadingAction: boolean
-  stores?: Store[]
+  stores?: StoreSummary[]
   currentStoreId?: string
   onSelectStore?: (storeId: string) => void
   onOpenAddStore?: () => void
@@ -63,11 +63,11 @@ export const Header: React.FC<HeaderProps> = ({
           {/* In-page Window Controls (Traffic Lights) */}
           <WindowControls />
 
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary font-black text-primary-foreground text-sm shadow-xs shrink-0">
-            T
-          </div>
+          <Button asChild variant="ghost" size="sm" className="px-2" title="返回全部 Takealot">
+            <a href="#/"><ArrowLeft /><span className="hidden sm:inline">管理中心</span></a>
+          </Button>
           <div className="flex items-center gap-2 min-w-0">
-            <h1 className="font-semibold text-sm text-foreground tracking-tight hidden md:inline truncate">
+            <h1 className="font-semibold text-sm text-foreground tracking-tight hidden 2xl:inline truncate">
               Takealot 掌柜
             </h1>
             <Badge

@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -16,7 +17,9 @@ import (
 
 type Store struct {
 	ID                string  `json:"id"`
-	Name              string  `json:"name"`
+	Name              string  `json:"name"` // 本地别名，沿用旧库中的显示名称
+	Group             string  `json:"group"`
+	SellerName        string  `json:"seller_name"`
 	Authorization     string  `json:"authorization"`
 	IsActive          bool    `json:"is_active"`
 	PriceDecreaseStep int     `json:"price_decrease_step"`
@@ -241,6 +244,15 @@ func (d *DB) migrate() error {
 	);`
 	if _, err := d.conn.Exec(storeTableQuery); err != nil {
 		return err
+	}
+
+	// 只增加展示字段，不重建店铺表或修改原来的名称、ID 和业务关联。
+	for _, column := range []string{"group_name", "seller_name"} {
+		if !columnExists(d.conn, "stores", column) {
+			if _, err := d.conn.Exec("ALTER TABLE stores ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
 	}
 
 	// 2. 检查 reprice_targets 是否需要迁移为 (store_id, target_key) 联合主键
@@ -486,76 +498,67 @@ func (d *DB) migrate() error {
 // 店铺管理 (Stores CRUD)
 // ----------------------------------------------------
 
+const storeFields = `id, name, group_name, seller_name, authorization, is_active, price_decrease_step, price_increase_step,
+	rrp_percentage, interval_minutes, bulk_stock, max_fetch_offers, COALESCE(min_price_ratio, 2.0), COALESCE(proxy_url, ''),
+	datetime(created_at, 'localtime'), datetime(updated_at, 'localtime')`
+
+func scanStore(row interface{ Scan(...any) error }) (*Store, error) {
+	var s Store
+	if err := row.Scan(&s.ID, &s.Name, &s.Group, &s.SellerName, &s.Authorization, &s.IsActive,
+		&s.PriceDecreaseStep, &s.PriceIncreaseStep, &s.RRPPercentage, &s.IntervalMinutes, &s.BulkStock,
+		&s.MaxFetchOffers, &s.MinPriceRatio, &s.ProxyURL, &s.CreatedAt, &s.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if s.MinPriceRatio <= 0 {
+		s.MinPriceRatio = 2
+	}
+	return &s, nil
+}
+
 func (d *DB) GetStores() ([]Store, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	rows, err := d.conn.Query(`
-		SELECT id, name, authorization, is_active, price_decrease_step, price_increase_step,
-		       rrp_percentage, interval_minutes, bulk_stock, max_fetch_offers, COALESCE(min_price_ratio, 2.0), COALESCE(proxy_url, ''),
-		       datetime(created_at, 'localtime'), datetime(updated_at, 'localtime')
-		FROM stores ORDER BY created_at ASC
-	`)
+	rows, err := d.conn.Query("SELECT " + storeFields + " FROM stores ORDER BY created_at ASC, rowid ASC")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
 	list := make([]Store, 0)
 	for rows.Next() {
-		var s Store
-		var activeInt int
-		if err := rows.Scan(&s.ID, &s.Name, &s.Authorization, &activeInt, &s.PriceDecreaseStep, &s.PriceIncreaseStep,
-			&s.RRPPercentage, &s.IntervalMinutes, &s.BulkStock, &s.MaxFetchOffers, &s.MinPriceRatio, &s.ProxyURL, &s.CreatedAt, &s.UpdatedAt); err != nil {
-			continue
+		s, err := scanStore(rows)
+		if err != nil {
+			return nil, err
 		}
-		s.IsActive = activeInt == 1
-		if s.MinPriceRatio <= 0 {
-			s.MinPriceRatio = 2.0
-		}
-		list = append(list, s)
+		list = append(list, *s)
 	}
-	return list, nil
+	return list, rows.Err()
 }
 
 func (d *DB) GetStore(id string) (*Store, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	return d.storeByID(id)
+}
 
-	if id == "" {
-		id = "default"
-	}
-
-	row := d.conn.QueryRow(`
-		SELECT id, name, authorization, is_active, price_decrease_step, price_increase_step,
-		       rrp_percentage, interval_minutes, bulk_stock, max_fetch_offers, COALESCE(min_price_ratio, 2.0), COALESCE(proxy_url, ''),
-		       datetime(created_at, 'localtime'), datetime(updated_at, 'localtime')
-		FROM stores WHERE id = ?
-	`, id)
-
-	var s Store
-	var activeInt int
-	if err := row.Scan(&s.ID, &s.Name, &s.Authorization, &activeInt, &s.PriceDecreaseStep, &s.PriceIncreaseStep,
-		&s.RRPPercentage, &s.IntervalMinutes, &s.BulkStock, &s.MaxFetchOffers, &s.MinPriceRatio, &s.ProxyURL, &s.CreatedAt, &s.UpdatedAt); err != nil {
-		return nil, err
-	}
-	s.IsActive = activeInt == 1
-	if s.MinPriceRatio <= 0 {
-		s.MinPriceRatio = 2.0
-	}
-	return &s, nil
+func (d *DB) storeByID(id string) (*Store, error) {
+	return scanStore(d.conn.QueryRow("SELECT "+storeFields+" FROM stores WHERE id = ?", id))
 }
 
 func (d *DB) SaveStore(s Store) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
 	if s.ID == "" {
-		s.ID = fmt.Sprintf("store_%d", time.Now().Unix())
+		return errors.New("缺少店铺 ID")
 	}
 	if s.Name == "" {
 		s.Name = "未命名店铺"
 	}
+	s.applyDefaults()
+	return d.saveStore(s, false)
+}
+
+func (s *Store) applyDefaults() {
 	if s.PriceDecreaseStep <= 0 {
 		s.PriceDecreaseStep = 1
 	}
@@ -577,19 +580,18 @@ func (d *DB) SaveStore(s Store) error {
 	if s.MinPriceRatio <= 0 {
 		s.MinPriceRatio = 2.0
 	}
+}
 
-	activeInt := 0
-	if s.IsActive {
-		activeInt = 1
-	}
-
-	_, err := d.conn.Exec(`
-		INSERT INTO stores (
-			id, name, authorization, is_active, price_decrease_step, price_increase_step,
-			rrp_percentage, interval_minutes, bulk_stock, max_fetch_offers, min_price_ratio, proxy_url, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'))
-		ON CONFLICT(id) DO UPDATE SET
+func (d *DB) saveStore(s Store, createOnly bool) error {
+	query := `INSERT INTO stores (
+		id, name, group_name, seller_name, authorization, is_active, price_decrease_step, price_increase_step,
+		rrp_percentage, interval_minutes, bulk_stock, max_fetch_offers, min_price_ratio, proxy_url, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'))`
+	if !createOnly {
+		query += ` ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
+			group_name = excluded.group_name,
+			seller_name = CASE WHEN stores.authorization = excluded.authorization THEN stores.seller_name ELSE '' END,
 			authorization = excluded.authorization,
 			is_active = excluded.is_active,
 			price_decrease_step = excluded.price_decrease_step,
@@ -600,8 +602,9 @@ func (d *DB) SaveStore(s Store) error {
 			max_fetch_offers = excluded.max_fetch_offers,
 			min_price_ratio = excluded.min_price_ratio,
 			proxy_url = excluded.proxy_url,
-			updated_at = datetime('now', 'localtime')
-	`, s.ID, s.Name, s.Authorization, activeInt, s.PriceDecreaseStep, s.PriceIncreaseStep,
+			updated_at = datetime('now', 'localtime')`
+	}
+	_, err := d.conn.Exec(query, s.ID, s.Name, s.Group, s.SellerName, s.Authorization, s.IsActive, s.PriceDecreaseStep, s.PriceIncreaseStep,
 		s.RRPPercentage, s.IntervalMinutes, s.BulkStock, s.MaxFetchOffers, s.MinPriceRatio, s.ProxyURL)
 	return err
 }
@@ -644,27 +647,19 @@ func (d *DB) EnsureDefaultStore(defaultAuth string, defaultDecrease, defaultIncr
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	var count int
-	err := d.conn.QueryRow(`SELECT COUNT(*) FROM stores`).Scan(&count)
-	if err == nil && count > 0 {
-		row := d.conn.QueryRow(`
-			SELECT id, name, authorization, is_active, price_decrease_step, price_increase_step,
-			       rrp_percentage, interval_minutes, bulk_stock, max_fetch_offers, COALESCE(proxy_url, ''),
-			       datetime(created_at, 'localtime'), datetime(updated_at, 'localtime')
-			FROM stores ORDER BY created_at ASC LIMIT 1
-		`)
-		var s Store
-		var activeInt int
-		if scanErr := row.Scan(&s.ID, &s.Name, &s.Authorization, &activeInt, &s.PriceDecreaseStep, &s.PriceIncreaseStep,
-			&s.RRPPercentage, &s.IntervalMinutes, &s.BulkStock, &s.MaxFetchOffers, &s.ProxyURL, &s.CreatedAt, &s.UpdatedAt); scanErr == nil {
-			s.IsActive = activeInt == 1
-			// 如果已有店铺缺少 authorization 且传入了有效的 defaultAuth，补全
-			if s.Authorization == "" && defaultAuth != "" {
-				_, _ = d.conn.Exec(`UPDATE stores SET authorization = ? WHERE id = ?`, defaultAuth, s.ID)
-				s.Authorization = defaultAuth
+	// 旧版授权只属于 default，不能在重启时填给任意一家待配置的新店。
+	s, err := scanStore(d.conn.QueryRow("SELECT " + storeFields + " FROM stores ORDER BY (id = 'default') DESC, created_at ASC LIMIT 1"))
+	if err == nil {
+		if s.ID == "default" && s.Authorization == "" && defaultAuth != "" {
+			if _, err := d.conn.Exec(`UPDATE stores SET authorization = ? WHERE id = 'default'`, defaultAuth); err != nil {
+				return nil, err
 			}
-			return &s, nil
+			s.Authorization = defaultAuth
 		}
+		return s, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
 	}
 
 	if defaultDecrease <= 0 {

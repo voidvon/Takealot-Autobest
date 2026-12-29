@@ -136,7 +136,17 @@ export interface StockHealthStats {
   recommended_for_replenishment_offer_count: number
 }
 
+export interface StoreSummary {
+  id: string
+  name: string
+  group: string
+  api_configured: boolean
+  status: Pick<EngineStatus, 'is_running' | 'is_paused'>
+}
+
 export interface Store {
+  group: string
+  seller_name: string
   id: string
   name: string
   authorization: string
