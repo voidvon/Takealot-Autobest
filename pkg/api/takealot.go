@@ -135,9 +135,7 @@ func (p *ClientPool) GetOrCreate(storeID, auth, proxyURL string) *Client {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if c, ok := p.clients[storeID]; ok {
-		if auth != "" {
-			c.SetAuthorization(auth)
-		}
+		c.SetAuthorization(auth)
 		c.SetProxy(proxyURL)
 		return c
 	}
@@ -193,7 +191,10 @@ func (c *Client) doRequest(method, urlStr string, body []byte) (*http.Response, 
 		}
 		c.setHeaders(req)
 
-		resp, err := c.httpClient.Do(req)
+		c.mu.RLock()
+		httpClient := c.httpClient
+		c.mu.RUnlock()
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			if attempt < maxRetries {
 				time.Sleep(baseDelay * time.Duration(attempt+1))
@@ -805,6 +806,8 @@ type OrderItemInfo struct {
 }
 
 type OrderRecord struct {
+	StoreID    string          `json:"store_id,omitempty"`
+	StoreName  string          `json:"store_name,omitempty"`
 	OrderID    int64           `json:"order_id"`
 	DateAuthed string          `json:"date_authed"`
 	OrderItems []OrderItemInfo `json:"order_items"`
@@ -882,6 +885,21 @@ func (c *Client) GetCustomerInvoices(orderID int64) ([]InvoiceDocument, error) {
 		return nil, err
 	}
 	return result.Documents, nil
+}
+
+// OpenCustomerInvoice uses the same store credentials and proxy as the order.
+// The caller is responsible for closing the response stream.
+func (c *Client) OpenCustomerInvoice(orderID, documentID int64) (io.ReadCloser, error) {
+	url := fmt.Sprintf("%s/v1/sales/orders/%d/customer_invoices/%d", SellerBaseURL, orderID, documentID)
+	resp, err := c.doRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return resp.Body, nil
 }
 
 type StockCounts struct {

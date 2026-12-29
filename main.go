@@ -120,13 +120,19 @@ func main() {
 			log.Printf("🏪 已成功就绪 %d 个店铺实例", len(stores))
 		}
 
-		// 监控商品双向同步保证 SQLite 持久化
-		dbTargets, err := database.LoadStoreTargets("default")
-		if err == nil && len(dbTargets) > 0 {
-			_ = cfgMgr.UpdateTargets(dbTargets)
-		} else if len(cfg.Targets) > 0 {
-			if err := database.SaveStoreTargets("default", cfg.Targets); err == nil {
-				log.Printf("📦 已将现有配置中的 %d 条商品监控数据导入 SQLite", len(cfg.Targets))
+		// Legacy files are import sources only. Do not copy one store's
+		// credentials or targets to a global config on every launch.
+		if defStore != nil && defStore.ID == "default" && len(cfg.Targets) > 0 {
+			if count, err := database.CountStoreTargets("default"); err == nil && count == 0 {
+				legacy := make(map[string]config.Target)
+				for key, target := range cfg.Targets {
+					if target.StoreID == "" || target.StoreID == "default" {
+						legacy[key] = target
+					}
+				}
+				if err := database.SaveStoreTargets("default", legacy); err != nil {
+					log.Printf("导入旧版监控配置失败: %v", err)
+				}
 			}
 		}
 	}

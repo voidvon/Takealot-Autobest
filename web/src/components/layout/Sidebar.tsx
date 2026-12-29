@@ -21,6 +21,8 @@ export type TabId = 'dashboard' | 'repricer' | 'catalog' | 'sales' | 'follow' | 
 
 interface SidebarProps {
   currentStoreId: string
+  storeName?: string
+  storeGroup?: string
   activeTab: TabId
   onSelectTab: (tab: TabId) => void
   repricingAlertCount?: number
@@ -32,6 +34,8 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({
   currentStoreId,
+  storeName,
+  storeGroup,
   activeTab,
   onSelectTab,
   repricingAlertCount = 0,
@@ -80,18 +84,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     {
       id: 'settings',
-      label: '店铺设置与授权',
+      label: currentStoreId === 'all' ? '全局设置' : '店铺设置与授权',
       icon: <Settings className="h-4 w-4 shrink-0" />,
     },
   ]
 
   return (
-    <aside className="w-full md:w-60 shrink-0 border-r border-border bg-card/95 backdrop-blur-sm flex flex-col justify-between p-3 h-full overflow-y-auto">
+    <aside className="w-full md:w-60 shrink-0 border-r border-border bg-card/95 backdrop-blur-sm flex flex-col justify-between p-3 max-md:max-h-44 md:h-full overflow-y-auto">
       <div className="space-y-4">
         {/* Navigation Group */}
         <div className="space-y-1">
-          <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80">
-            控制中心 (Nova)
+          <div className="px-2 py-3 mb-2 border-b space-y-1">
+            <h1 className="text-base font-semibold break-words">{storeName ? `${storeName} · 工作台` : '跨店汇总'}</h1>
+            {storeName && <p className="text-xs text-muted-foreground break-words">{storeGroup || '未分组'} · {currentStoreId}</p>}
           </div>
           <nav className="space-y-0.5">
             {navItems.map((item) => {

@@ -83,9 +83,6 @@ func NewEngine(cfgMgr *config.Manager, clientPool *api.ClientPool, database *db.
 }
 
 func (e *Engine) getOrCreateWorker(storeID string) *StoreWorker {
-	if storeID == "" {
-		storeID = "default"
-	}
 	e.workerMu.Lock()
 	defer e.workerMu.Unlock()
 
@@ -122,13 +119,9 @@ func (e *Engine) Log(message, level string, storeInfo ...string) {
 		e.logs = e.logs[1:]
 	}
 	e.logs = append(e.logs, entry)
-	subs := make([]chan LogEntry, 0, len(e.subscribers))
+	// Non-blocking sends and unsubscribe/close share the same lock.
+	defer e.logMu.Unlock()
 	for ch := range e.subscribers {
-		subs = append(subs, ch)
-	}
-	e.logMu.Unlock()
-
-	for _, ch := range subs {
 		select {
 		case ch <- entry:
 		default:
@@ -160,6 +153,9 @@ func (e *Engine) GetRecentLogs() []LogEntry {
 }
 
 func (e *Engine) StartReprice(storeID string) (bool, string) {
+	if strings.TrimSpace(storeID) == "" || storeID == "all" {
+		return false, "请选择有效店铺"
+	}
 	if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
 		e.Log("❌ 启动失败: 未登录、VIP 已失效或无法在线验证，请检查会员账号", "ERROR", storeID, "")
 		return false, "未登录、VIP 已失效或无法在线验证，请检查会员账号"
@@ -196,6 +192,9 @@ func (e *Engine) StartReprice(storeID string) (bool, string) {
 }
 
 func (e *Engine) PauseReprice(storeID string) (bool, string) {
+	if strings.TrimSpace(storeID) == "" || storeID == "all" {
+		return false, "请选择有效店铺"
+	}
 	w := e.getOrCreateWorker(storeID)
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -213,6 +212,9 @@ func (e *Engine) PauseReprice(storeID string) (bool, string) {
 }
 
 func (e *Engine) StopReprice(storeID string) (bool, string) {
+	if strings.TrimSpace(storeID) == "" || storeID == "all" {
+		return false, "请选择有效店铺"
+	}
 	w := e.getOrCreateWorker(storeID)
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -400,7 +402,12 @@ func (e *Engine) GetStatus(storeID string) Status {
 		return e.GetAllStatus()
 	}
 
-	w := e.getOrCreateWorker(storeID)
+	e.workerMu.RLock()
+	w := e.workers[storeID]
+	e.workerMu.RUnlock()
+	if w == nil {
+		return Status{StoreID: storeID}
+	}
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
@@ -802,6 +809,9 @@ type FollowItem struct {
 }
 
 func (e *Engine) RunFollowBatch(storeID string, items []FollowItem) (bool, string) {
+	if strings.TrimSpace(storeID) == "" || storeID == "all" {
+		return false, "请选择有效店铺"
+	}
 	if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
 		return false, "请登录并开通有效 VIP"
 	}

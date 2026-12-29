@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react'
-import { api } from '../../api/client'
-import type { OfferViewModel, PriorityStatus, TargetConfig, RepriceHistoryRecord, Store } from '../../types'
+import { useWorkspaceApi } from '../../api/workspace'
+import type { OfferViewModel, PriorityStatus, RepriceHistoryRecord, Store } from '../../types'
 import { Card, CardHeader, CardTitle, CardContent } from '../ui/card'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
@@ -33,6 +33,7 @@ export interface RepricerTabProps {
 }
 
 export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefreshStores }) => {
+  const api = useWorkspaceApi()
   const storeRatio = currentStore?.min_price_ratio && currentStore.min_price_ratio > 0 ? currentStore.min_price_ratio : 2.0
 
   const [activeSubTab, setActiveSubTab] = useState<'status' | 'logs'>('status')
@@ -42,7 +43,11 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
   const [searchQuery, setSearchQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | PriorityStatus | 'selected'>('all')
   const [savingTargets, setSavingTargets] = useState(false)
-  const [hasChanges, setHasChanges] = useState(false)
+  // Updates create new objects only for changed rows. Keep the original
+  // references so saving an overview never resubmits another shop's data.
+  const [savedOffers, setSavedOffers] = useState<OfferViewModel[]>([])
+  const changedOffers = offers.filter((offer, index) => offer !== savedOffers[index])
+  const hasChanges = changedOffers.length > 0
 
   // Running logs state
   const [historyRecords, setHistoryRecords] = useState<RepriceHistoryRecord[]>([])
@@ -75,6 +80,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
       const list = await api.getRepriceHistory(200)
       setHistoryRecords(list || [])
     } catch (err: any) {
+      if (api.signal.aborted) return
       console.error('获取调价运行日志失败:', err)
     } finally {
       setLogsLoading(false)
@@ -88,7 +94,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
       const res = await api.getOffers(sync)
       if (res.success && res.offers) {
         setOffers(res.offers)
-        setHasChanges(false)
+        setSavedOffers(res.offers)
         if (sync && res.auto_updated_min_count && res.auto_updated_min_count > 0) {
           toast.success(
             '同步完成，已自动刷新防亏底价',
@@ -99,6 +105,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
         }
       }
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('获取调价商品列表失败', err.message)
     } finally {
       setLoading(false)
@@ -148,53 +155,41 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
   }, [historyRecords, searchQuery])
 
   // Handlers for modifying targets
-  const handleToggleSelect = (key: string) => {
+  const handleToggleSelect = (item: OfferViewModel) => {
     setOffers((prev) =>
-      prev.map((o) => (o.key === key ? { ...o, selected: !o.selected } : o))
+      prev.map((o) => (o === item ? { ...o, selected: !o.selected } : o))
     )
-    setHasChanges(true)
   }
 
-  const handleMinPriceChange = (key: string, val: number) => {
+  const handleMinPriceChange = (item: OfferViewModel, val: number) => {
     setOffers((prev) =>
-      prev.map((o) => (o.key === key ? { ...o, min_price: val } : o))
+      prev.map((o) => (o === item ? { ...o, min_price: val } : o))
     )
-    setHasChanges(true)
   }
 
-  const handleMaxPriceChange = (key: string, val: number) => {
+  const handleMaxPriceChange = (item: OfferViewModel, val: number) => {
     setOffers((prev) =>
-      prev.map((o) => (o.key === key ? { ...o, max_price: val } : o))
+      prev.map((o) => (o === item ? { ...o, max_price: val } : o))
     )
-    setHasChanges(true)
   }
 
   const handleSelectAllFiltered = (selected: boolean) => {
-    const keys = new Set(filteredOffers.map((o) => o.key))
+    const keys = new Set(filteredOffers)
     setOffers((prev) =>
-      prev.map((o) => (keys.has(o.key) ? { ...o, selected } : o))
+      prev.map((o) => (keys.has(o) && o.selected !== selected ? { ...o, selected } : o))
     )
-    setHasChanges(true)
   }
 
   const handleSaveAllTargets = async () => {
     setSavingTargets(true)
     try {
-      const targetsMap: Record<string, TargetConfig> = {}
-      offers.forEach((o) => {
-        targetsMap[o.key] = {
-          selected: o.selected,
-          min_price: o.min_price || 0,
-          max_price: o.max_price || 0,
-          store_id: o.store_id,
-        }
-      })
-      const res = await api.saveTargets(targetsMap)
+      const res = await api.saveTargets(changedOffers)
       if (res.success) {
-        setHasChanges(false)
+        setSavedOffers(offers)
         toast.success('监控配置已保存', '监控配置已成功保存并立即生效！')
       }
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('保存失败', err.message)
     } finally {
       setSavingTargets(false)
@@ -242,6 +237,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
       setEditOffer({ open: false })
       loadOffers()
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('修改价格失败', err.message)
     } finally {
       setEditOffer((prev) => ({ ...prev, saving: false }))
@@ -318,11 +314,10 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
     if (currentStore && batchRatio > 0 && batchRatio !== currentStore.min_price_ratio) {
       api.updateStore({ id: currentStore.id, min_price_ratio: batchRatio }).then(() => {
         if (onRefreshStores) onRefreshStores()
-      }).catch(console.error)
+      }).catch(err => { if (!api.signal.aborted) toast.error('保存折算倍数失败', err.message) })
     }
 
     setOffers(updated)
-    setHasChanges(true)
     setBatchMinPriceModalOpen(false)
     toast.success('保护底价计算并更新成功', `已为 ${updatedCount} 款商品计算并更新底价，请点击【保存已修改的配置】提交生效`)
   }
@@ -335,10 +330,10 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
           <RefreshCw className="h-3.5 w-3.5" />
           <span>刷新列表 (毫秒级)</span>
         </Button>
-        <Button variant="outline" size="sm" onClick={() => loadOffers(true)} loading={syncing} className="gap-1.5 text-xs border-primary/40 text-primary hover:bg-primary/5">
+        {!api.overview && <Button variant="outline" size="sm" onClick={() => loadOffers(true)} loading={syncing} className="gap-1.5 text-xs border-primary/40 text-primary hover:bg-primary/5">
           <CloudDownload className="h-3.5 w-3.5" />
           <span>从店铺全量同步商品</span>
-        </Button>
+        </Button>}
         <Button
           variant="outline"
           size="sm"
@@ -564,7 +559,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
 
                   return (
                     <TableRow
-                      key={item.key}
+                      key={JSON.stringify([item.store_id, item.key])}
                       className={item.selected ? 'bg-muted/40' : undefined}
                     >
                       {/* Checkbox */}
@@ -572,7 +567,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                         <input
                           type="checkbox"
                           checked={item.selected}
-                          onChange={() => handleToggleSelect(item.key)}
+                          onChange={() => handleToggleSelect(item)}
                           className="rounded text-primary focus:ring-primary h-4 w-4 cursor-pointer"
                         />
                       </TableCell>
@@ -694,7 +689,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                               value={item.min_price || ''}
                               placeholder="底价"
                               onChange={(e) =>
-                                handleMinPriceChange(item.key, parseInt(e.target.value) || 0)
+                                handleMinPriceChange(item, parseInt(e.target.value) || 0)
                               }
                               className="w-full text-center h-8 text-xs font-mono font-semibold"
                               title="最低保护底价（R）：无论竞品降至何价，绝不突破此底价"
@@ -708,7 +703,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                               value={item.max_price || ''}
                               placeholder="封顶"
                               onChange={(e) =>
-                                handleMaxPriceChange(item.key, parseInt(e.target.value) || 0)
+                                handleMaxPriceChange(item, parseInt(e.target.value) || 0)
                               }
                               className="w-full text-center h-8 text-xs font-mono"
                               title="最高封顶价（R）：对手提价或独家时回升的最大上限"

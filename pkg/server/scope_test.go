@@ -1,0 +1,195 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"takealot/pkg/api"
+	"takealot/pkg/config"
+	"takealot/pkg/db"
+	"takealot/pkg/engine"
+)
+
+func workspaceServer(t *testing.T) *Server {
+	t.Helper()
+	dir := t.TempDir()
+	d, err := db.New(filepath.Join(dir, "workspace.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	for _, id := range []string{"default", "branch"} {
+		if err := d.SaveStore(db.Store{ID: id, Name: id, IntervalMinutes: 11, MinPriceRatio: 1.75}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool := api.NewClientPool()
+	cfg := config.NewManager(dir)
+	return NewServer(cfg, pool, engine.NewEngine(cfg, pool, d, nil), d, nil, nil, nil, nil, "test")
+}
+
+func workspaceRequest(t *testing.T, s *Server, method, path, body string, code int, ids ...string) string {
+	t.Helper()
+	r := httptest.NewRequest(method, "http://localhost/api/"+path, strings.NewReader(body))
+	for _, id := range ids {
+		r.Header.Add("X-Store-Id", id)
+	}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != code {
+		t.Fatalf("%s %s %q expected %d: %d %s", method, path, ids, code, w.Code, w.Body.String())
+	}
+	return w.Body.String()
+}
+
+func TestInvalidStoreCannotReachBusinessHandlers(t *testing.T) {
+	s := workspaceServer(t)
+	for _, path := range []string{
+		"config", "targets", "test_auth", "stores/sync", "follow/start",
+		"reprice/start", "reprice/pause", "reprice/stop",
+		"official/offers/create", "official/offers/update", "official/offers/status", "official/offers/batch",
+		"fulfillment/shipments/create", "fulfillment/shipments/delete", "fulfillment/shipments/status",
+		"fulfillment/shipments/item/update", "fulfillment/offer/quick-update",
+		"fulfillment/bookings/create", "fulfillment/bookings/status", "fulfillment/bookings/delete",
+	} {
+		t.Run(path, func(t *testing.T) {
+			for _, ids := range [][]string{nil, {""}, {"all"}, {" "}, {"default", "branch"}} {
+				workspaceRequest(t, s, "POST", path, "{}", 400, ids...)
+			}
+			workspaceRequest(t, s, "POST", path, "{}", 404, "absent")
+			workspaceRequest(t, s, "POST", path+"?store_id=branch", "{}", 400, "default")
+			workspaceRequest(t, s, "POST", path, `{"store_id":"branch"}`, 400, "default")
+		})
+	}
+	for _, path := range []string{"config", "offers", "targets", "reprice/status", "logs/history", "reprice/history", "follow/history", "official/offers/batch/list", "fulfillment/bookings", "fulfillment/shipments"} {
+		workspaceRequest(t, s, "GET", path, "", 400)
+		workspaceRequest(t, s, "GET", path, "", 404, "absent")
+		workspaceRequest(t, s, "GET", path+"?store_id=default&store_id=branch", "", 400)
+	}
+	for _, path := range []string{"config", "stores/detail", "official/offers", "official/sales", "official/sales/orders/invoices", "fulfillment/shipments", "fulfillment/bookings"} {
+		workspaceRequest(t, s, "GET", path, "", 400, "all")
+	}
+	workspaceRequest(t, s, "POST", "official/offers/update", `{"store_id":"branch","tsin_id":"1","min_price":91}`, 400, "all")
+	workspaceRequest(t, s, "POST", "targets", `{"sku":{"store_id":"branch","min_price":91}}`, 400, "default")
+	workspaceRequest(t, s, "PUT", "stores?store_id=branch", `{"id":"default","group":"bad"}`, 400, "default")
+	workspaceRequest(t, s, "DELETE", "stores?id=default&store_id=branch", "", 400)
+	workspaceRequest(t, s, "POST", "reprice/stop_all", "", 400, "branch")
+	if s.clientPool.Get("default") != nil || s.clientPool.Get("branch") != nil {
+		t.Fatal("unexpected seller API client")
+	}
+	for _, id := range []string{"default", "branch"} {
+		st, err := s.db.GetStore(id)
+		if err != nil || st.Group != "" || st.IntervalMinutes != 11 {
+			t.Fatalf("modified store %s: %+v %v", id, st, err)
+		}
+		if n, err := s.db.CountStoreTargets(id); err != nil || n != 0 {
+			t.Fatal("wrote unexpected targets")
+		}
+	}
+}
+
+func TestOverviewAndStoreOwnership(t *testing.T) {
+	s := workspaceServer(t)
+	for _, id := range []string{"default", "branch"} {
+		if err := s.db.SaveStoreCachedOffers(id, []db.CachedOffer{{Key: "same", Title: id}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workspaceRequest(t, s, "POST", "targets", `{"same":{"min_price":19}}`, 200, "branch")
+	var offers struct {
+		Offers []OfferViewModel `json:"offers"`
+	}
+	raw := workspaceRequest(t, s, "GET", "offers", "", 200, "all")
+	if err := json.Unmarshal([]byte(raw), &offers); err != nil || len(offers.Offers) != 2 {
+		t.Fatalf("overview: %s %v", raw, err)
+	}
+	for _, row := range offers.Offers {
+		if row.Title != row.StoreID || row.MinPrice != map[string]int{"default": 0, "branch": 19}[row.StoreID] {
+			t.Fatalf("mixed offer: %+v", row)
+		}
+	}
+	workspaceRequest(t, s, "POST", "targets/batch", `{"stores":{"default":{"same":{"min_price":41}},"branch":{"same":{"min_price":89}}}}`, 200, "all")
+	for _, id := range []string{"", "all", "absent"} {
+		body := fmt.Sprintf(`{"stores":{"branch":{"same":{"min_price":999}},"%s":{"other":{"selected":true}}}}`, id)
+		workspaceRequest(t, s, "POST", "targets/batch", body, 400, "all")
+	}
+	workspaceRequest(t, s, "POST", "targets/batch", `{"stores":{"branch":{"same":{"store_id":"default"}}}}`, 400, "all")
+	for id, want := range map[string]int{"default": 41, "branch": 89} {
+		targets, err := s.db.LoadStoreTargets(id)
+		if err != nil || len(targets) != 1 || targets["same"].MinPrice != want {
+			t.Fatalf("targets changed: %v %v", targets, err)
+		}
+	}
+	s.eng.Log("private-default", "INFO", "default")
+	s.eng.Log("private-branch", "INFO", "branch")
+	raw = workspaceRequest(t, s, "GET", "logs/history?store_id=branch", "", 200)
+	if strings.Contains(raw, "private-default") || !strings.Contains(raw, "private-branch") {
+		t.Fatal(raw)
+	}
+	raw = workspaceRequest(t, s, "GET", "reprice/status", "", 200, "all")
+	if !strings.Contains(raw, `"store_id":"all"`) {
+		t.Fatal(raw)
+	}
+	workspaceRequest(t, s, "POST", "reprice/stop_all", "", 200, "all")
+	workspaceRequest(t, s, "POST", "config", `{"authorization":"mock","interval_minutes":21}`, 200, "branch")
+	workspaceRequest(t, s, "POST", "config?store_id=branch", `{"price_decrease_step":2}`, 200)
+	st, err := s.db.GetStore("branch")
+	if err != nil || st.Authorization != "mock" || st.IntervalMinutes != 21 || st.MinPriceRatio != 1.75 || st.PriceDecreaseStep != 2 {
+		t.Fatalf("lost parameters %+v %v", st, err)
+	}
+	st, err = s.db.GetStore("default")
+	global := s.cfgMgr.Get()
+	if err != nil || st.Authorization != "" || st.IntervalMinutes != 11 || global.Authorization != "" || len(global.Targets) > 0 {
+		t.Fatal("configuration escaped workspace")
+	}
+}
+
+func TestFulfillmentRejectsForeignRecords(t *testing.T) {
+	s := workspaceServer(t)
+	for _, path := range []string{"fulfillment/shipments", "fulfillment/bookings"} {
+		if got := workspaceRequest(t, s, "GET", path, "", 200, "default"); strings.TrimSpace(got) != "[]" {
+			t.Fatal("reading an empty store created data", got)
+		}
+	}
+	sh, err := s.db.CreateStoreShipment("branch", "SH-1", "draft", "JHB", "", []db.ShipmentItemRecord{{OrderID: 79, ShipQty: 4}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	booking, err := s.db.CreateStoreBooking("branch", sh.ID, "JHB", "2026-12-31", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.db.GetStoreShipments("branch", "")
+	if err != nil || len(list) != 1 || len(list[0].Items) != 1 {
+		t.Fatalf("%v %v", list, err)
+	}
+	item := list[0].Items[0]
+	for _, tc := range []struct {
+		path, body string
+		id         int64
+	}{
+		{"shipments/status", `{"id":%d,"status":"shipped"}`, sh.ID},
+		{"shipments/item/update", `{"item_id":%d,"ship_qty":2}`, item.ID},
+		{"bookings/create", `{"shipment_id":%d}`, sh.ID},
+		{"bookings/status", `{"id":%d,"status":"completed"}`, booking.ID},
+		{"bookings/delete", `{"id":%d}`, booking.ID},
+		{"shipments/delete", `{"id":%d}`, sh.ID},
+	} {
+		workspaceRequest(t, s, "POST", "fulfillment/"+tc.path, fmt.Sprintf(tc.body, tc.id), 404, "default")
+	}
+	list, err = s.db.GetStoreShipments("branch", "draft")
+	if err != nil || len(list) != 1 || len(list[0].Items) != 1 || list[0].Items[0].ShipQty != 4 {
+		t.Fatalf("changed shipment %+v %v", list, err)
+	}
+	bookings, err := s.db.GetStoreBookings("branch")
+	if err != nil || len(bookings) != 1 || bookings[0].Status != "scheduled" || bookings[0].ShipmentNo != sh.ShipmentNumber {
+		t.Fatalf("changed booking %+v %v", bookings, err)
+	}
+	workspaceRequest(t, s, "POST", "fulfillment/shipments/status", fmt.Sprintf(`{"id":%d,"status":"confirmed"}`, sh.ID), 200, "branch")
+	workspaceRequest(t, s, "POST", "fulfillment/bookings/delete", fmt.Sprintf(`{"id":%d}`, booking.ID), 200, "branch")
+	workspaceRequest(t, s, "POST", "fulfillment/shipments/delete", fmt.Sprintf(`{"id":%d}`, sh.ID), 200, "branch")
+}

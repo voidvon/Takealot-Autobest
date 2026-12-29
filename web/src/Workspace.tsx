@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
-import { api } from './api/client'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api as management } from './api/client'
+import { useWorkspaceApi } from './api/workspace'
 import type { EngineStatus, Store, StoreSummary, AccountStatus, UpdateInfo } from './types'
 import { workspaceHash } from './lib/routes'
 import { toast } from './components/ui/use-toast'
@@ -13,7 +14,6 @@ import { FollowTab } from './components/follow/FollowTab'
 import { SettingsTab } from './components/settings/SettingsTab'
 
 interface WorkspaceProps {
-  currentStoreId: string
   activeTab: TabId
   stores: StoreSummary[]
   refreshList: () => Promise<void>
@@ -29,9 +29,18 @@ interface WorkspaceProps {
 }
 
 export default function Workspace({
-  currentStoreId, activeTab, stores, refreshList, accountStatus, version, updateInfo,
+  activeTab, stores, refreshList, accountStatus, version, updateInfo,
   darkMode, onToggleDarkMode, onOpenAccount, onOpenUpdate, onCheckUpdate, onCreate,
 }: WorkspaceProps) {
+  const api = useWorkspaceApi()
+  const currentStoreId = api.storeId
+  const summary = stores.find(row => row.id === currentStoreId)
+  const chooseStore = api.overview && (activeTab === 'catalog' || activeTab === 'follow')
+  useEffect(() => {
+    const original = document.title
+    document.title = summary ? `${summary.name} · 工作台 · Takealot` : '跨店汇总 · Takealot'
+    return () => { document.title = original }
+  }, [summary?.name])
   const [loadingAction, setLoadingAction] = useState(false)
   const [currentStore, setCurrentStore] = useState<Store>()
   const [detailError, setDetailError] = useState('')
@@ -42,8 +51,10 @@ export default function Workspace({
     if (!needsDetail) return
     const controller = new AbortController()
     setDetailError('')
-    api.getStoreDetail(currentStoreId, controller.signal).then(({ store }) => {
-      if (!controller.signal.aborted && store.id === currentStoreId) setCurrentStore(store)
+    management.getStoreDetail(currentStoreId, controller.signal).then(({ store }) => {
+      if (controller.signal.aborted) return
+      if (store.id !== currentStoreId) throw new Error('返回的店铺信息不匹配')
+      setCurrentStore(store)
     }).catch(err => {
       if (!controller.signal.aborted) setDetailError(err.message)
     })
@@ -51,26 +62,45 @@ export default function Workspace({
   }, [currentStoreId, needsDetail, revision])
 
   const loadStores = async () => {
+    if (api.signal.aborted) return
     setRevision(prev => prev + 1)
     await refreshList()
   }
 
-  const handleSelectTab = (tab: TabId) => { window.location.hash = workspaceHash(currentStoreId, tab) }
+  const handleSelectTab = (tab: TabId) => { if (!api.signal.aborted) window.location.hash = workspaceHash(currentStoreId, tab) }
   const handleSelectStore = (id: string) => { window.location.hash = workspaceHash(id, activeTab) }
 
   // Engine status
   const [status, setStatus] = useState<EngineStatus>({
-    is_running: false,
-    is_paused: false,
+    is_running: summary?.status.is_running ?? false,
+    is_paused: summary?.status.is_paused ?? false,
     total_checked: 0,
     total_repriced: 0,
     countdown_seconds: 0,
     last_run_time: '',
   })
 
+  const statusRequest = useRef(0)
+  const refreshStatus = useCallback(async () => {
+    const sequence = ++statusRequest.current
+    try {
+      const next = await api.getRepriceStatus()
+      if (sequence === statusRequest.current && next.store_id === api.storeId) setStatus(next)
+    } catch {
+      // Keep the last known status until the next poll.
+    }
+  }, [api])
+
   useEffect(() => {
-    api.getRepriceStatus().then(setStatus).catch(() => {})
-  }, [currentStoreId])
+    refreshStatus()
+    const refresh = () => { if (!document.hidden) refreshStatus() }
+    const timer = setInterval(refresh, 15000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [refreshStatus])
 
   // 本地实时每秒倒计时
   useEffect(() => {
@@ -89,84 +119,30 @@ export default function Workspace({
     return () => clearInterval(tickTimer)
   }, [status.is_running, status.is_paused, status.countdown_seconds])
 
-  // 智能校准
-  useEffect(() => {
-    if (!status.is_running) return
-
-    const syncCalibrate = () => {
-      if (document.hidden) return
-      api.getRepriceStatus().then((s) => {
-        if (s) setStatus(s)
-      }).catch(() => {})
-    }
-
-    const intervalTimer = setInterval(syncCalibrate, 15000)
-
-    const handleVisibility = () => {
-      if (!document.hidden) syncCalibrate()
-    }
-    document.addEventListener('visibilitychange', handleVisibility)
-
-    return () => {
-      clearInterval(intervalTimer)
-      document.removeEventListener('visibilitychange', handleVisibility)
-    }
-  }, [status.is_running, currentStoreId])
-
-  // Engine controls for active store
-  const handleStartReprice = async () => {
-    if (!accountStatus?.eligible) {
+  async function control(action: 'start' | 'pause' | 'stop', batch = api.overview) {
+    if (loadingAction || api.signal.aborted) return
+    if (action === 'start' && !accountStatus?.eligible) {
       onOpenAccount()
       return
     }
-
+    if (!batch && action === 'start' && !summary?.api_configured) {
+      handleSelectTab('settings')
+      toast.info('请先配置店铺 API 授权', summary?.name)
+      return
+    }
     setLoadingAction(true)
+    ++statusRequest.current
     try {
-      const res = await api.startReprice()
-      if (res.success) {
-        setStatus((prev) => ({ ...prev, is_running: true, is_paused: false }))
-        api.getRepriceStatus().then((s) => {
-          if (s) setStatus(s)
-        }).catch(() => {})
-        await loadStores()
+      if (batch) {
+        const res = await api.batchReprice(action)
+        toast.info('批量巡检操作结果', res.results.join('\n') || '没有可操作的店铺')
       } else {
-        toast.error('启动调价失败', res.message || '未知错误')
+        const res = await { start: api.startReprice, pause: api.pauseReprice, stop: api.stopReprice }[action]()
+        if (!res.success) toast.error('巡检操作失败', res.message)
       }
-    } catch (e: any) {
-      toast.error('启动调价失败', e.message)
-    } finally {
-      setLoadingAction(false)
-    }
-  }
-
-  const handlePauseReprice = async () => {
-    setLoadingAction(true)
-    try {
-      const res = await api.pauseReprice()
-      if (res.success) {
-        setStatus((prev) => ({ ...prev, is_paused: !prev.is_paused }))
-        api.getRepriceStatus().then((s) => {
-          if (s) setStatus(s)
-        }).catch(() => {})
-        await loadStores()
-      }
-    } catch (e: any) {
-      toast.error('暂停操作失败', e.message)
-    } finally {
-      setLoadingAction(false)
-    }
-  }
-
-  const handleStopReprice = async () => {
-    setLoadingAction(true)
-    try {
-      const res = await api.stopReprice()
-      if (res.success) {
-        setStatus((prev) => ({ ...prev, is_running: false, is_paused: false, countdown_seconds: 0 }))
-        await loadStores()
-      }
-    } catch (e: any) {
-      toast.error('停止操作失败', e.message)
+      await Promise.all([refreshStatus(), refreshList()])
+    } catch (err) {
+      if (!api.signal.aborted) toast.error('巡检操作失败', err instanceof Error ? err.message : undefined)
     } finally {
       setLoadingAction(false)
     }
@@ -178,9 +154,9 @@ export default function Workspace({
       <Header
         version={version}
         status={status}
-        onStartReprice={handleStartReprice}
-        onPauseReprice={handlePauseReprice}
-        onStopReprice={handleStopReprice}
+        onStartReprice={() => control('start')}
+        onPauseReprice={() => control('pause')}
+        onStopReprice={() => control('stop')}
         loadingAction={loadingAction}
         stores={stores}
         currentStoreId={currentStoreId}
@@ -188,33 +164,15 @@ export default function Workspace({
         onOpenAddStore={onCreate}
         updateInfo={updateInfo}
         onOpenUpdate={onOpenUpdate}
-        onStartAllReprice={async () => {
-          if (!accountStatus?.eligible) {
-            onOpenAccount()
-            return
-          }
-          try {
-            const res = await api.startAllReprice()
-            await loadStores()
-            toast.success('已执行一键启动所有店铺巡检', res.results.join('\n'))
-          } catch (e: any) {
-            toast.error('一键启动失败', e.message)
-          }
-        }}
-        onStopAllReprice={async () => {
-          try {
-            const res = await api.stopAllReprice()
-            await loadStores()
-            toast.warning('已执行一键停止所有店铺巡检', res.results.join('\n'))
-          } catch (e: any) {
-            toast.error('一键停止失败', e.message)
-          }
-        }}
+        onStartAllReprice={() => control('start', true)}
+        onStopAllReprice={() => control('stop', true)}
       />
 
       {/* Main Layout: Sidebar + Tab Content */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row w-full max-w-[1680px] mx-auto overflow-hidden">
         <Sidebar
+          storeName={summary?.name}
+          storeGroup={summary?.group}
           currentStoreId={currentStoreId}
           activeTab={activeTab}
           onSelectTab={handleSelectTab}
@@ -226,12 +184,32 @@ export default function Workspace({
 
         {/* Tab Content Area: keyed with currentStoreId so switching store resets and reloads views cleanly */}
         <main key={`${activeTab}-${currentStoreId}`} className="flex-1 min-h-0 h-full p-4 sm:p-6 lg:p-8 overflow-y-auto min-w-0">
+          {summary && !summary.api_configured && activeTab !== 'settings' && (
+            <div className="mb-5 break-words rounded-lg border bg-muted/40 px-4 py-3 text-sm">
+              {summary.name} 尚未配置卖家 API，仅可查看本地数据。
+              <a className="ml-2 text-primary hover:underline" href={workspaceHash(summary.id, 'settings')}>前往店铺设置</a>
+            </div>
+          )}
+          {chooseStore && (
+            <section className="space-y-4">
+              <h2 className="text-xl font-semibold">请选择店铺查看{activeTab === 'catalog' ? '官方商品与库存' : '批量跟卖与队列'}</h2>
+              <div className="flex flex-wrap gap-3">
+                {stores.map(row => (
+                  <a key={row.id} className="rounded-lg border bg-card px-4 py-3 hover:border-primary" href={workspaceHash(row.id, activeTab)}>
+                    {row.name} <span className="text-muted-foreground text-xs">{row.group || row.id}</span>
+                  </a>
+                ))}
+                {!stores.length && <a className="text-primary" href="#/">返回管理中心新建店铺</a>}
+              </div>
+            </section>
+          )}
           {needsDetail && !currentStore && <p role="status">{detailError || '正在加载店铺配置…'}</p>}
           {activeTab === 'dashboard' && (
             <DashboardTab
               onNavigate={handleSelectTab}
-              onStartReprice={handleStartReprice}
+              onStartReprice={() => control('start')}
               isRunning={status.is_running}
+              isPaused={status.is_paused}
             />
           )}
 
@@ -239,11 +217,11 @@ export default function Workspace({
             <RepricerTab currentStore={currentStore} onRefreshStores={loadStores} />
           )}
 
-          {activeTab === 'catalog' && (!needsDetail || currentStore) && <CatalogTab currentStore={currentStore} />}
+          {activeTab === 'catalog' && currentStore && <CatalogTab currentStore={currentStore} />}
 
-          {activeTab === 'sales' && <SalesTab />}
+          {activeTab === 'sales' && <SalesTab storeName={summary?.name} />}
 
-          {activeTab === 'follow' && <FollowTab onNavigateLogs={() => handleSelectTab('repricer')} />}
+          {activeTab === 'follow' && !chooseStore && <FollowTab onNavigateLogs={() => handleSelectTab('repricer')} />}
 
           {activeTab === 'settings' && (!needsDetail || currentStore) && (
             <SettingsTab

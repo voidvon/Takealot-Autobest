@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { api } from '../../api/client'
+import { useWorkspaceApi } from '../../api/workspace'
 import type { FollowItem, BatchJobRecord, BatchStatusResponse } from '../../types'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '../ui/card'
 import { Button } from '../ui/button'
@@ -31,6 +31,7 @@ interface FollowTabProps {
 }
 
 export const FollowTab: React.FC<FollowTabProps> = ({ onNavigateLogs }) => {
+  const api = useWorkspaceApi()
   const [activeTab, setActiveTab] = useState('excel-follow')
 
   // --- Excel Follow State ---
@@ -78,6 +79,7 @@ export const FollowTab: React.FC<FollowTabProps> = ({ onNavigateLogs }) => {
       const list = await api.getOfficialBatchList(50)
       setBatchJobs(list || [])
     } catch (e: any) {
+      if (api.signal.aborted) return
       console.error('Failed to load batch jobs:', e)
     } finally {
       setBatchLoading(false)
@@ -106,6 +108,7 @@ export const FollowTab: React.FC<FollowTabProps> = ({ onNavigateLogs }) => {
         toast.error('文件解析失败')
       }
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('上传解析失败', err.message)
     } finally {
       setLoading(false)
@@ -145,6 +148,7 @@ export const FollowTab: React.FC<FollowTabProps> = ({ onNavigateLogs }) => {
         toast.error('启动失败', res.message)
       }
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('提交任务失败', err.message)
     } finally {
       setSubmitting(false)
@@ -159,6 +163,7 @@ export const FollowTab: React.FC<FollowTabProps> = ({ onNavigateLogs }) => {
       // Refresh list to show updated status
       loadBatchJobs()
     } catch (err: any) {
+      if (api.signal.aborted) return
       setBatchDetailModal({ open: true, batchId, loading: false, error: err.message })
     }
   }
@@ -176,6 +181,7 @@ export const FollowTab: React.FC<FollowTabProps> = ({ onNavigateLogs }) => {
       setCreateBatchModal({ open: false, jsonContent: '' })
       loadBatchJobs()
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('批处理提交失败', err.message)
     } finally {
       setCreateBatchModal((prev) => ({ ...prev, submitting: false }))
@@ -221,7 +227,7 @@ export const FollowTab: React.FC<FollowTabProps> = ({ onNavigateLogs }) => {
                 </CardDescription>
               </div>
               <a
-                href="/api/follow/template"
+                href={`/api/follow/template?store_id=${encodeURIComponent(api.storeId)}`}
                 download="批量导入模板.xlsx"
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:text-primary/80 transition-colors bg-primary/10 hover:bg-primary/15 px-3 py-1.5 rounded-lg shrink-0"
               >

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ExternalLink } from 'lucide-react'
 import { api } from '../../api/client'
 import type { StoreSummary } from '../../types'
@@ -14,6 +14,11 @@ interface AddStoreModalProps {
 
 // Mounted only while open. Existing credentials never need to be fetched here.
 export function AddStoreModal({ store, onClose, onSuccess }: AddStoreModalProps) {
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const [name, setName] = useState(store?.name ?? '')
   const [group, setGroup] = useState(store?.group ?? '')
   const [authorization, setAuthorization] = useState('')
@@ -62,7 +67,7 @@ export function AddStoreModal({ store, onClose, onSuccess }: AddStoreModalProps)
       const result = store
         ? await api.updateStore({ id: store.id, ...fields })
         : await api.createStore({ ...fields, ...pricing, proxy_url: proxy.trim(), seller_name: sellerName ?? '' })
-      onSuccess(result.store)
+      if (mounted.current) onSuccess(result.store)
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败，请重试')
       setSaving(false)

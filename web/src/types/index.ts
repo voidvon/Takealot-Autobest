@@ -103,6 +103,8 @@ export interface OrderItemInfo {
 }
 
 export interface OrderRecord {
+  store_id?: string
+  store_name?: string
   order_id: number
   date_authed: string
   order_items: OrderItemInfo[]

@@ -85,3 +85,21 @@ func TestResolveTSINRejectsMissingOffer(t *testing.T) {
 		})
 	}
 }
+
+func TestInvoiceUsesStoreClient(t *testing.T) {
+	client := NewClient("invoice-shop")
+	client.httpClient.Transport = offerTestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") != "Key invoice-shop" || r.Method != http.MethodGet || r.URL.Path != "/v1/sales/orders/79/customer_invoices/31" {
+			t.Fatal("invoice was requested outside its order context")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("mock-pdf"))}, nil
+	})
+	doc, err := client.OpenCustomerInvoice(79, 31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer doc.Close()
+	if data, err := io.ReadAll(doc); err != nil || string(data) != "mock-pdf" {
+		t.Fatal(err)
+	}
+}

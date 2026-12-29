@@ -59,43 +59,6 @@ func NewServer(cfgMgr *config.Manager, clientPool *api.ClientPool, eng *engine.E
 	return s
 }
 
-func (s *Server) isAllStores(r *http.Request) bool {
-	storeID := strings.TrimSpace(r.Header.Get("X-Store-Id"))
-	if storeID == "" {
-		storeID = strings.TrimSpace(r.URL.Query().Get("store_id"))
-	}
-	return storeID == "all"
-}
-
-func (s *Server) getStoreContext(r *http.Request) (*db.Store, *api.Client, error) {
-	storeID := strings.TrimSpace(r.Header.Get("X-Store-Id"))
-	if storeID == "" {
-		storeID = strings.TrimSpace(r.URL.Query().Get("store_id"))
-	}
-	if storeID != "" && storeID != "all" {
-		st, err := s.db.GetStore(storeID)
-		if err == nil && st != nil {
-			client := s.clientPool.GetOrCreate(st.ID, st.Authorization, st.ProxyURL)
-			return st, client, nil
-		}
-	}
-	// Fallback to first store in DB
-	if s.db != nil {
-		stores, err := s.db.GetStores()
-		if err == nil && len(stores) > 0 {
-			st := &stores[0]
-			client := s.clientPool.GetOrCreate(st.ID, st.Authorization, st.ProxyURL)
-			return st, client, nil
-		}
-		defStore, err := s.db.EnsureDefaultStore("", 1, 1, 5, 1, 1000, 120.0)
-		if err == nil && defStore != nil {
-			client := s.clientPool.GetOrCreate(defStore.ID, defStore.Authorization, defStore.ProxyURL)
-			return defStore, client, nil
-		}
-	}
-	return nil, nil, fmt.Errorf("未找到有效店铺")
-}
-
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Restrict local control API to this app's origins; do not expose the
@@ -132,7 +95,7 @@ func (s *Server) Handler() http.Handler {
 
 		// Account access and stop operations remain available without VIP.
 		if !strings.HasPrefix(path, "/api/") ||
-			strings.HasPrefix(path, "/api/account/") || path == "/api/reprice/stop" || path == "/api/reprice/stop_all" || path == "/api/reprice/pause" ||
+			strings.HasPrefix(path, "/api/account/") || path == "/api/reprice/stop" || path == "/api/reprice/stop_all" || path == "/api/reprice/pause" || path == "/api/reprice/pause_all" ||
 			path == "/api/version" {
 			s.mux.ServeHTTP(w, r)
 			return
@@ -166,57 +129,59 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/account/register", s.handleAccountRegister)
 	s.mux.HandleFunc("/api/account/logout", s.handleAccountLogout)
 	s.mux.HandleFunc("/api/account/refresh", s.handleAccountRefresh)
-	s.mux.HandleFunc("/api/config", s.handleConfig)
-	s.mux.HandleFunc("/api/test_auth", s.handleTestAuth)
-	s.mux.HandleFunc("/api/offers", s.handleOffers)
-	s.mux.HandleFunc("/api/targets", s.handleTargets)
-	s.mux.HandleFunc("/api/reprice/start", s.handleRepriceStart)
-	s.mux.HandleFunc("/api/reprice/pause", s.handleRepricePause)
-	s.mux.HandleFunc("/api/reprice/stop", s.handleRepriceStop)
+	s.mux.HandleFunc("/api/config", s.singleStore(s.handleConfig))
+	s.mux.HandleFunc("/api/test_auth", s.singleStore(s.handleTestAuth))
+	s.mux.HandleFunc("/api/offers", s.withOverview(s.handleOffers))
+	s.mux.HandleFunc("/api/targets/batch", s.handleBatchTargets)
+	s.mux.HandleFunc("/api/targets", s.withOverview(s.handleTargets))
+	s.mux.HandleFunc("/api/reprice/start", s.singleStore(s.handleRepriceStart))
+	s.mux.HandleFunc("/api/reprice/pause", s.singleStore(s.handleRepricePause))
+	s.mux.HandleFunc("/api/reprice/stop", s.singleStore(s.handleRepriceStop))
 	s.mux.HandleFunc("/api/reprice/start_all", s.handleRepriceStartAll)
 	s.mux.HandleFunc("/api/reprice/stop_all", s.handleRepriceStopAll)
-	s.mux.HandleFunc("/api/reprice/status", s.handleRepriceStatus)
-	s.mux.HandleFunc("/api/reprice/history", s.handleRepriceHistory)
+	s.mux.HandleFunc("/api/reprice/pause_all", s.handleRepricePauseAll)
+	s.mux.HandleFunc("/api/reprice/status", s.withOverview(s.handleRepriceStatus))
+	s.mux.HandleFunc("/api/reprice/history", s.withOverview(s.handleRepriceHistory))
 	s.mux.HandleFunc("/api/stores", s.handleStores)
-	s.mux.HandleFunc("/api/stores/detail", s.handleStoreDetail)
+	s.mux.HandleFunc("/api/stores/detail", s.singleStore(s.handleStoreDetail))
 	s.mux.HandleFunc("/api/stores/test", s.handleStoreTest)
-	s.mux.HandleFunc("/api/stores/sync", s.handleStoreSync)
+	s.mux.HandleFunc("/api/stores/sync", s.singleStore(s.handleStoreSync))
 	s.mux.HandleFunc("/api/follow/upload", s.handleFollowUpload)
 	s.mux.HandleFunc("/api/follow/template", s.handleFollowTemplate)
-	s.mux.HandleFunc("/api/follow/start", s.handleFollowStart)
-	s.mux.HandleFunc("/api/follow/history", s.handleFollowHistory)
-	s.mux.HandleFunc("/api/logs/stream", s.handleLogsStream)
-	s.mux.HandleFunc("/api/logs/history", s.handleLogsHistory)
+	s.mux.HandleFunc("/api/follow/start", s.singleStore(s.handleFollowStart))
+	s.mux.HandleFunc("/api/follow/history", s.withOverview(s.handleFollowHistory))
+	s.mux.HandleFunc("/api/logs/stream", s.withOverview(s.handleLogsStream))
+	s.mux.HandleFunc("/api/logs/history", s.withOverview(s.handleLogsHistory))
 
 	// Official Takealot Seller API endpoints
-	s.mux.HandleFunc("/api/official/offers", s.handleOfficialOffers)
-	s.mux.HandleFunc("/api/official/offers/count", s.handleOfficialOffersCount)
-	s.mux.HandleFunc("/api/official/offers/single", s.handleOfficialOfferSingle)
-	s.mux.HandleFunc("/api/official/offers/create", s.handleOfficialOfferCreate)
-	s.mux.HandleFunc("/api/official/offers/update", s.handleOfficialOfferUpdate)
-	s.mux.HandleFunc("/api/official/offers/status", s.handleOfficialOfferStatus)
-	s.mux.HandleFunc("/api/official/offers/batch", s.handleOfficialOfferBatch)
-	s.mux.HandleFunc("/api/official/offers/batch/status", s.handleOfficialBatchStatus)
-	s.mux.HandleFunc("/api/official/offers/batch/list", s.handleOfficialBatchList)
-	s.mux.HandleFunc("/api/official/sales", s.handleOfficialSales)
-	s.mux.HandleFunc("/api/official/sales/summary", s.handleOfficialSalesSummary)
-	s.mux.HandleFunc("/api/official/sales/orders", s.handleOfficialSalesOrders)
-	s.mux.HandleFunc("/api/official/sales/orders/invoices", s.handleOfficialCustomerInvoices)
-	s.mux.HandleFunc("/api/official/stock/counts", s.handleOfficialStockCounts)
-	s.mux.HandleFunc("/api/official/stock/health", s.handleOfficialStockHealth)
+	s.mux.HandleFunc("/api/official/offers", s.singleStore(s.handleOfficialOffers))
+	s.mux.HandleFunc("/api/official/offers/count", s.withOverview(s.handleOfficialOffersCount))
+	s.mux.HandleFunc("/api/official/offers/single", s.singleStore(s.handleOfficialOfferSingle))
+	s.mux.HandleFunc("/api/official/offers/create", s.singleStore(s.handleOfficialOfferCreate))
+	s.mux.HandleFunc("/api/official/offers/update", s.singleStore(s.handleOfficialOfferUpdate))
+	s.mux.HandleFunc("/api/official/offers/status", s.singleStore(s.handleOfficialOfferStatus))
+	s.mux.HandleFunc("/api/official/offers/batch", s.singleStore(s.handleOfficialOfferBatch))
+	s.mux.HandleFunc("/api/official/offers/batch/status", s.singleStore(s.handleOfficialBatchStatus))
+	s.mux.HandleFunc("/api/official/offers/batch/list", s.withOverview(s.handleOfficialBatchList))
+	s.mux.HandleFunc("/api/official/sales", s.singleStore(s.handleOfficialSales))
+	s.mux.HandleFunc("/api/official/sales/summary", s.withOverview(s.handleOfficialSalesSummary))
+	s.mux.HandleFunc("/api/official/sales/orders", s.withOverview(s.handleOfficialSalesOrders))
+	s.mux.HandleFunc("/api/official/sales/orders/invoices", s.singleStore(s.handleOfficialCustomerInvoices))
+	s.mux.HandleFunc("/api/official/stock/counts", s.withOverview(s.handleOfficialStockCounts))
+	s.mux.HandleFunc("/api/official/stock/health", s.withOverview(s.handleOfficialStockHealth))
 
 	// Inbound & Order Fulfillment endpoints (交货期订单、草稿/确认/已发货单、送仓预约)
-	s.mux.HandleFunc("/api/fulfillment/leadtime-orders", s.handleLeadtimeOrders)
-	s.mux.HandleFunc("/api/fulfillment/shipments", s.handleShipments)
-	s.mux.HandleFunc("/api/fulfillment/shipments/create", s.handleShipmentCreate)
-	s.mux.HandleFunc("/api/fulfillment/shipments/status", s.handleShipmentUpdateStatus)
-	s.mux.HandleFunc("/api/fulfillment/shipments/delete", s.handleShipmentDelete)
-	s.mux.HandleFunc("/api/fulfillment/shipments/item/update", s.handleShipmentItemUpdate)
-	s.mux.HandleFunc("/api/fulfillment/offer/quick-update", s.handleOfferQuickUpdate)
-	s.mux.HandleFunc("/api/fulfillment/bookings", s.handleBookings)
-	s.mux.HandleFunc("/api/fulfillment/bookings/create", s.handleBookingCreate)
-	s.mux.HandleFunc("/api/fulfillment/bookings/status", s.handleBookingStatus)
-	s.mux.HandleFunc("/api/fulfillment/bookings/delete", s.handleBookingDelete)
+	s.mux.HandleFunc("/api/fulfillment/leadtime-orders", s.singleStore(s.handleLeadtimeOrders))
+	s.mux.HandleFunc("/api/fulfillment/shipments", s.singleStore(s.handleShipments))
+	s.mux.HandleFunc("/api/fulfillment/shipments/create", s.singleStore(s.handleShipmentCreate))
+	s.mux.HandleFunc("/api/fulfillment/shipments/status", s.singleStore(s.handleShipmentUpdateStatus))
+	s.mux.HandleFunc("/api/fulfillment/shipments/delete", s.singleStore(s.handleShipmentDelete))
+	s.mux.HandleFunc("/api/fulfillment/shipments/item/update", s.singleStore(s.handleShipmentItemUpdate))
+	s.mux.HandleFunc("/api/fulfillment/offer/quick-update", s.singleStore(s.handleOfferQuickUpdate))
+	s.mux.HandleFunc("/api/fulfillment/bookings", s.singleStore(s.handleBookings))
+	s.mux.HandleFunc("/api/fulfillment/bookings/create", s.singleStore(s.handleBookingCreate))
+	s.mux.HandleFunc("/api/fulfillment/bookings/status", s.singleStore(s.handleBookingStatus))
+	s.mux.HandleFunc("/api/fulfillment/bookings/delete", s.singleStore(s.handleBookingDelete))
 
 	// Automatic Updater endpoints
 	s.mux.HandleFunc("/api/updater/check", s.handleUpdaterCheck)
@@ -454,94 +419,87 @@ func (s *Server) handleAccountLogout(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, 200, s.accountMgr.GetStatus())
 }
 
-func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	store, client, _ := s.getStoreContext(r)
-	if r.Method == http.MethodGet {
-		cfg := s.cfgMgr.Get()
-		if store != nil {
-			cfg.Authorization = store.Authorization
-			cfg.PriceDecreaseStep = store.PriceDecreaseStep
-			cfg.PriceIncreaseStep = store.PriceIncreaseStep
-			cfg.RRPPercentage = store.RRPPercentage
-			cfg.IntervalMinutes = store.IntervalMinutes
-			cfg.BulkStock = store.BulkStock
-			cfg.MaxFetchOffers = store.MaxFetchOffers
-			if store.MinPriceRatio > 0 {
-				cfg.MinPriceRatio = store.MinPriceRatio
-			} else {
-				cfg.MinPriceRatio = 2.0
-			}
-			if s.db != nil {
-				cfg.Targets, _ = s.db.LoadStoreTargets(store.ID)
-			}
-		}
-		jsonResponse(w, http.StatusOK, cfg)
-		return
-	}
-	if r.Method == http.MethodPost {
-		var newCfg config.Config
-		if err := json.NewDecoder(r.Body).Decode(&newCfg); err != nil {
-			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, store *db.Store) {
+	switch r.Method {
+	case http.MethodGet:
+		targets, err := s.db.LoadStoreTargets(store.ID)
+		if err != nil {
+			storeError(w, err)
 			return
 		}
-		if store != nil && s.db != nil {
-			store.Authorization = newCfg.Authorization
-			if newCfg.PriceDecreaseStep > 0 {
-				store.PriceDecreaseStep = newCfg.PriceDecreaseStep
-			}
-			if newCfg.PriceIncreaseStep > 0 {
-				store.PriceIncreaseStep = newCfg.PriceIncreaseStep
-			}
-			if newCfg.RRPPercentage >= 100 {
-				store.RRPPercentage = newCfg.RRPPercentage
-			}
-			if newCfg.IntervalMinutes > 0 {
-				store.IntervalMinutes = newCfg.IntervalMinutes
-			}
-			if newCfg.BulkStock > 0 {
-				store.BulkStock = newCfg.BulkStock
-			}
-			if newCfg.MaxFetchOffers > 0 {
-				store.MaxFetchOffers = newCfg.MaxFetchOffers
-			}
-			if newCfg.MinPriceRatio > 0 {
-				store.MinPriceRatio = newCfg.MinPriceRatio
-			}
-			_ = s.db.SaveStore(*store)
-			if client != nil {
-				client.SetAuthorization(newCfg.Authorization)
-			}
+		jsonResponse(w, http.StatusOK, config.Config{
+			Authorization:     store.Authorization,
+			PriceDecreaseStep: store.PriceDecreaseStep, PriceIncreaseStep: store.PriceIncreaseStep,
+			RRPPercentage: store.RRPPercentage, IntervalMinutes: store.IntervalMinutes,
+			BulkStock: store.BulkStock, MaxFetchOffers: store.MaxFetchOffers,
+			MinPriceRatio: store.MinPriceRatio, Targets: targets,
+		})
+	case http.MethodPost:
+		var patch struct {
+			config.Config
+			Authorization *string `json:"authorization"`
 		}
-		_ = s.cfgMgr.Update(newCfg)
-		s.eng.Log("⚙️ 系统配置已更新并保存", "INFO")
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "无效店铺配置"})
+			return
+		}
+		updated, err := s.db.UpdateStore(store.ID, func(st *db.Store) error {
+			if patch.Authorization != nil {
+				st.Authorization = *patch.Authorization
+			}
+			if patch.PriceDecreaseStep > 0 {
+				st.PriceDecreaseStep = patch.PriceDecreaseStep
+			}
+			if patch.PriceIncreaseStep > 0 {
+				st.PriceIncreaseStep = patch.PriceIncreaseStep
+			}
+			if patch.RRPPercentage >= 100 {
+				st.RRPPercentage = patch.RRPPercentage
+			}
+			if patch.IntervalMinutes > 0 {
+				st.IntervalMinutes = patch.IntervalMinutes
+			}
+			if patch.BulkStock > 0 {
+				st.BulkStock = patch.BulkStock
+			}
+			if patch.MaxFetchOffers > 0 {
+				st.MaxFetchOffers = patch.MaxFetchOffers
+			}
+			if patch.MinPriceRatio > 0 {
+				st.MinPriceRatio = patch.MinPriceRatio
+			}
+			return nil
+		})
+		if err != nil {
+			storeError(w, err)
+			return
+		}
+		if s.clientPool != nil {
+			s.clientPool.GetOrCreate(updated.ID, updated.Authorization, updated.ProxyURL)
+		}
+		if s.eng != nil {
+			s.eng.Log("店铺配置已更新", "INFO", updated.ID, updated.Name)
+		}
 		jsonResponse(w, http.StatusOK, map[string]any{"success": true, "message": "配置保存成功"})
-		return
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
-	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 }
 
-func (s *Server) handleTestAuth(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleTestAuth(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	store, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"success": false, "message": "未获取到有效店铺客户端"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	res := client.TestConnection()
-	storeName := ""
-	storeID := ""
-	if store != nil {
-		storeName = store.Name
-		storeID = store.ID
-	}
+	storeName, storeID := store.Name, store.ID
 	if res.Success {
 		if seller, err := client.GetSellerInfo(); err == nil && seller != nil && seller.DisplayName != "" {
-			if store != nil {
-				_ = s.db.SetSellerName(store.ID, seller.DisplayName)
-			}
+			_ = s.db.SetSellerName(store.ID, seller.DisplayName)
 		}
 		s.eng.Log(fmt.Sprintf("🔑 店铺 [%s] %s", storeName, res.Message), "SUCCESS", storeID, storeName)
 	} else {
@@ -572,13 +530,13 @@ type OfferViewModel struct {
 	StoreName       string `json:"store_name,omitempty"`
 }
 
-func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if s.isAllStores(r) {
+	if store.ID == "all" {
 		stores, err := s.db.GetStores()
 		if err != nil || len(stores) == 0 {
 			jsonResponse(w, http.StatusOK, map[string]any{
@@ -601,9 +559,6 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request) {
 			parsed := make([]OfferViewModel, 0, len(cached))
 			for _, c := range cached {
 				targetInfo := allTargets[c.StoreID+":"+c.Key]
-				if targetInfo.StoreID == "" {
-					targetInfo = allTargets[c.Key]
-				}
 				sName := storeNameMap[c.StoreID]
 				if sName == "" {
 					sName = c.StoreID
@@ -638,11 +593,7 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-	}
-
-	store, client, err := s.getStoreContext(r)
-	if err != nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		storeError(w, err)
 		return
 	}
 
@@ -653,7 +604,7 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request) {
 	forceSync := r.URL.Query().Get("sync") == "true"
 
 	// 1. 优先从本地 SQLite 秒级读取（彻底消除打开页面发起 1000 次 API 的性能与限流问题）
-	if !forceSync && s.db != nil {
+	if !forceSync {
 		cached, err := s.db.LoadStoreCachedOffers(store.ID)
 		if err == nil && len(cached) > 0 {
 			parsed := make([]OfferViewModel, 0, len(cached))
@@ -697,6 +648,14 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request) {
 		maxFetch = 1000
 	}
 
+	if store.Authorization == "" && !forceSync {
+		jsonResponse(w, http.StatusOK, map[string]any{"success": true, "total": 0, "offers": []OfferViewModel{}, "source": "cache"})
+		return
+	}
+	client := s.storeClient(w, store)
+	if client == nil {
+		return
+	}
 	rawOffers, err := client.GetAllOffers(maxFetch)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
@@ -815,161 +774,30 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
-	if s.isAllStores(r) {
-		if r.Method == http.MethodGet {
-			targets, _ := s.db.LoadStoreTargets("all")
-			jsonResponse(w, http.StatusOK, targets)
-			return
-		}
-		if r.Method == http.MethodPost {
-			bodyBytes, err := io.ReadAll(r.Body)
-			if err != nil {
-				jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-				return
-			}
-
-			var wrapper struct {
-				Targets map[string]config.Target `json:"targets"`
-			}
-			targets := make(map[string]config.Target)
-			if err := json.Unmarshal(bodyBytes, &wrapper); err == nil && len(wrapper.Targets) > 0 {
-				targets = wrapper.Targets
-			} else {
-				_ = json.Unmarshal(bodyBytes, &targets)
-			}
-
-			storeTargets := make(map[string]map[string]config.Target)
-			for key, tgt := range targets {
-				stID := tgt.StoreID
-				cleanKey := key
-				if idx := strings.Index(cleanKey, ":"); idx > 0 {
-					if stID == "" {
-						stID = cleanKey[:idx]
-					}
-					cleanKey = cleanKey[idx+1:]
-				}
-				if stID == "" {
-					stID = "default"
-				}
-				if storeTargets[stID] == nil {
-					storeTargets[stID] = make(map[string]config.Target)
-				}
-				storeTargets[stID][cleanKey] = tgt
-			}
-
-			for stID, tgts := range storeTargets {
-				_ = s.db.SaveStoreTargets(stID, tgts)
-			}
-			s.eng.Log(fmt.Sprintf("💾 已保存全店铺监控配置（共 %d 个监控条目）", len(targets)), "INFO", "all", "全部店铺")
-			jsonResponse(w, http.StatusOK, map[string]any{"success": true, "message": "全店铺监控配置保存成功", "count": len(targets)})
-			return
-		}
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	store, _, err := s.getStoreContext(r)
-	if err != nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
-
-	if r.Method == http.MethodGet {
-		targets := make(map[string]config.Target)
-		if s.db != nil {
-			targets, _ = s.db.LoadStoreTargets(store.ID)
-		}
-		jsonResponse(w, http.StatusOK, targets)
-		return
-	}
-
-	if r.Method == http.MethodPost {
-		bodyBytes, err := io.ReadAll(r.Body)
-		if err != nil {
-			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-
-		var wrapper struct {
-			Targets map[string]config.Target `json:"targets"`
-		}
-		targets := make(map[string]config.Target)
-		if err := json.Unmarshal(bodyBytes, &wrapper); err == nil && len(wrapper.Targets) > 0 {
-			targets = wrapper.Targets
-		} else {
-			_ = json.Unmarshal(bodyBytes, &targets)
-		}
-
-		if s.db != nil {
-			if err := s.db.SaveStoreTargets(store.ID, targets); err != nil {
-				jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": fmt.Sprintf("SQLite 写入失败: %v", err)})
-				return
-			}
-		}
-		_ = s.cfgMgr.UpdateTargets(targets)
-		s.eng.Log(fmt.Sprintf("💾 店铺 [%s] 已保存 %d 个监控商品配置至数据库", store.Name, len(targets)), "INFO", store.ID, store.Name)
-		jsonResponse(w, http.StatusOK, map[string]any{"success": true, "message": "监控商品保存成功", "count": len(targets)})
-		return
-	}
-
-	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-}
-
-func (s *Server) handleRepriceStart(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRepriceStart(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.isAllStores(r) {
-		results := s.eng.StartAll()
-		jsonResponse(w, http.StatusOK, map[string]any{"success": true, "message": "已启动全部店铺巡检", "results": results})
-		return
-	}
-	store, _, _ := s.getStoreContext(r)
-	storeID := "default"
-	if store != nil {
-		storeID = store.ID
-	}
-	ok, msg := s.eng.StartReprice(storeID)
+	ok, msg := s.eng.StartReprice(store.ID)
 	jsonResponse(w, http.StatusOK, map[string]any{"success": ok, "message": msg})
 }
 
-func (s *Server) handleRepricePause(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRepricePause(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.isAllStores(r) {
-		results := s.eng.PauseAll()
-		jsonResponse(w, http.StatusOK, map[string]any{"success": true, "message": "已切换全部店铺巡检暂停状态", "results": results})
-		return
-	}
-	store, _, _ := s.getStoreContext(r)
-	storeID := "default"
-	if store != nil {
-		storeID = store.ID
-	}
-	ok, msg := s.eng.PauseReprice(storeID)
+	ok, msg := s.eng.PauseReprice(store.ID)
 	jsonResponse(w, http.StatusOK, map[string]any{"success": ok, "message": msg})
 }
 
-func (s *Server) handleRepriceStop(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRepriceStop(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.isAllStores(r) {
-		results := s.eng.StopAll()
-		jsonResponse(w, http.StatusOK, map[string]any{"success": true, "message": "已停止全部店铺巡检", "results": results})
-		return
-	}
-	store, _, _ := s.getStoreContext(r)
-	storeID := "default"
-	if store != nil {
-		storeID = store.ID
-	}
-	ok, msg := s.eng.StopReprice(storeID)
+	ok, msg := s.eng.StopReprice(store.ID)
 	jsonResponse(w, http.StatusOK, map[string]any{"success": ok, "message": msg})
 }
 
@@ -978,7 +806,24 @@ func (s *Server) handleRepriceStartAll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !matchesStore(r, "all") {
+		storeError(w, db.ErrStoreID)
+		return
+	}
 	results := s.eng.StartAll()
+	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "results": results})
+}
+
+func (s *Server) handleRepricePauseAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !matchesStore(r, "all") {
+		storeError(w, db.ErrStoreID)
+		return
+	}
+	results := s.eng.PauseAll()
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "results": results})
 }
 
@@ -987,21 +832,20 @@ func (s *Server) handleRepriceStopAll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !matchesStore(r, "all") {
+		storeError(w, db.ErrStoreID)
+		return
+	}
 	results := s.eng.StopAll()
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "results": results})
 }
 
-func (s *Server) handleRepriceStatus(w http.ResponseWriter, r *http.Request) {
-	if s.isAllStores(r) {
-		jsonResponse(w, http.StatusOK, s.eng.GetStatus("all"))
-		return
+func (s *Server) handleRepriceStatus(w http.ResponseWriter, r *http.Request, store *db.Store) {
+	status := s.eng.GetStatus(store.ID)
+	if store.ID != "all" {
+		status.StoreName = store.Name
 	}
-	store, _, _ := s.getStoreContext(r)
-	storeID := "default"
-	if store != nil {
-		storeID = store.ID
-	}
-	jsonResponse(w, http.StatusOK, s.eng.GetStatus(storeID))
+	jsonResponse(w, http.StatusOK, status)
 }
 
 func (s *Server) handleFollowUpload(w http.ResponseWriter, r *http.Request) {
@@ -1147,17 +991,13 @@ func (s *Server) handleFollowTemplate(w http.ResponseWriter, r *http.Request) {
 	_ = f.Write(w)
 }
 
-func (s *Server) handleFollowStart(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleFollowStart(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	store, _, _ := s.getStoreContext(r)
-	storeID := "default"
-	if store != nil {
-		storeID = store.ID
-	}
+	storeID := store.ID
 
 	var req struct {
 		Items []engine.FollowItem `json:"items"`
@@ -1167,11 +1007,15 @@ func (s *Server) handleFollowStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(store.Authorization) == "" {
+		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "请先配置店铺 API 授权"})
+		return
+	}
 	ok, msg := s.eng.RunFollowBatch(storeID, req.Items)
 	jsonResponse(w, http.StatusOK, map[string]any{"success": ok, "message": msg})
 }
 
-func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
@@ -1187,6 +1031,9 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 
 	// Send recent logs first
 	for _, entry := range s.eng.GetRecentLogs() {
+		if store.ID != "all" && entry.StoreID != store.ID {
+			continue
+		}
 		data, _ := json.Marshal(entry)
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", string(data))
 	}
@@ -1201,6 +1048,9 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			if store.ID != "all" && entry.StoreID != store.ID {
+				continue
+			}
 			data, _ := json.Marshal(entry)
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", string(data))
 			flusher.Flush()
@@ -1208,13 +1058,20 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleLogsHistory(w http.ResponseWriter, r *http.Request) {
-	jsonResponse(w, http.StatusOK, s.eng.GetRecentLogs())
+func (s *Server) handleLogsHistory(w http.ResponseWriter, r *http.Request, store *db.Store) {
+	logs := s.eng.GetRecentLogs()
+	filtered := logs[:0]
+	for _, entry := range logs {
+		if store.ID == "all" || entry.StoreID == store.ID {
+			filtered = append(filtered, entry)
+		}
+	}
+	jsonResponse(w, http.StatusOK, filtered)
 }
 
 // --- Official Takealot Seller API Handlers ---
 
-func (s *Server) handleOfficialOffers(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialOffers(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1223,9 +1080,8 @@ func (s *Server) handleOfficialOffers(w http.ResponseWriter, r *http.Request) {
 	pageSize, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
 	filter := r.URL.Query().Get("filter")
 
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	res, err := client.GetOfficialOffers(page, pageSize, filter)
@@ -1236,13 +1092,13 @@ func (s *Server) handleOfficialOffers(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOfficialOffersCount(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialOffersCount(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if s.isAllStores(r) {
+	if store.ID == "all" {
 		stores, err := s.db.GetStores()
 		if err != nil || len(stores) == 0 {
 			jsonResponse(w, http.StatusOK, map[string]any{"count": 0})
@@ -1272,9 +1128,8 @@ func (s *Server) handleOfficialOffersCount(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	count, err := client.GetOfficialOffersCount()
@@ -1285,7 +1140,7 @@ func (s *Server) handleOfficialOffersCount(w http.ResponseWriter, r *http.Reques
 	jsonResponse(w, http.StatusOK, map[string]any{"count": count})
 }
 
-func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPatch && r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1329,25 +1184,11 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 		payload[k] = v
 	}
 
-	requestedStoreID := strings.TrimSpace(req.StoreID)
-	if requestedStoreID != "" {
-		r.Header.Set("X-Store-Id", requestedStoreID)
-	} else {
-		requestedStoreID = strings.TrimSpace(r.Header.Get("X-Store-Id"))
-		if requestedStoreID == "" {
-			requestedStoreID = strings.TrimSpace(r.URL.Query().Get("store_id"))
-		}
-	}
-	store, client, cErr := s.getStoreContext(r)
-	if cErr != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
-		return
-	}
-	if requestedStoreID != "" && (store == nil || store.ID != requestedStoreID) {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "请选择商品所属的有效店铺"})
-		return
-	}
 	if len(payload) > 0 {
+		client := s.storeClient(w, store)
+		if client == nil {
+			return
+		}
 		offerID := req.OfferID
 		if offerID == "" {
 			var err error
@@ -1363,12 +1204,7 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	targetStoreID := "default"
-	targetStoreName := "默认店铺"
-	if store != nil {
-		targetStoreID = store.ID
-		targetStoreName = store.Name
-	}
+	targetStoreID, targetStoreName := store.ID, store.Name
 	cacheKey := strings.TrimSpace(req.TargetKey)
 	if cacheKey == "" {
 		cacheKey = req.TSINID
@@ -1410,7 +1246,7 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "message": "商品参数更新成功"})
 }
 
-func (s *Server) handleOfficialSales(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialSales(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1420,9 +1256,8 @@ func (s *Server) handleOfficialSales(w http.ResponseWriter, r *http.Request) {
 	startDate := r.URL.Query().Get("start_date")
 	endDate := r.URL.Query().Get("end_date")
 
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	res, err := client.GetSales(page, pageSize, startDate, endDate)
@@ -1433,13 +1268,13 @@ func (s *Server) handleOfficialSales(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOfficialSalesSummary(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialSalesSummary(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if s.isAllStores(r) {
+	if store.ID == "all" {
 		stores, err := s.db.GetStores()
 		if err != nil || len(stores) == 0 {
 			jsonResponse(w, http.StatusOK, []any{})
@@ -1498,9 +1333,8 @@ func (s *Server) handleOfficialSalesSummary(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	summary, err := client.GetSalesSummary()
@@ -1511,7 +1345,7 @@ func (s *Server) handleOfficialSalesSummary(w http.ResponseWriter, r *http.Reque
 	jsonResponse(w, http.StatusOK, summary)
 }
 
-func (s *Server) handleOfficialSalesOrders(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialSalesOrders(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1521,7 +1355,7 @@ func (s *Server) handleOfficialSalesOrders(w http.ResponseWriter, r *http.Reques
 	startDate := r.URL.Query().Get("start_date")
 	endDate := r.URL.Query().Get("end_date")
 
-	if s.isAllStores(r) {
+	if store.ID == "all" {
 		stores, err := s.db.GetStores()
 		if err != nil || len(stores) == 0 {
 			jsonResponse(w, http.StatusOK, api.SalesOrdersResponse{})
@@ -1542,7 +1376,10 @@ func (s *Server) handleOfficialSalesOrders(w http.ResponseWriter, r *http.Reques
 				if err == nil && orders != nil {
 					mu.Lock()
 					combined.PageSummary.Total += orders.PageSummary.Total
-					combined.Orders = append(combined.Orders, orders.Orders...)
+					for _, order := range orders.Orders {
+						order.StoreID, order.StoreName = store.ID, store.Name
+						combined.Orders = append(combined.Orders, order)
+					}
 					mu.Unlock()
 				}
 			}(st)
@@ -1554,9 +1391,8 @@ func (s *Server) handleOfficialSalesOrders(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	orders, err := client.GetSalesOrders(startDate, endDate, page, pageSize)
@@ -1564,23 +1400,42 @@ func (s *Server) handleOfficialSalesOrders(w http.ResponseWriter, r *http.Reques
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
+	for i := range orders.Orders {
+		orders.Orders[i].StoreID, orders.Orders[i].StoreName = store.ID, store.Name
+	}
 	jsonResponse(w, http.StatusOK, orders)
 }
 
-func (s *Server) handleOfficialCustomerInvoices(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialCustomerInvoices(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	orderIDStr := r.URL.Query().Get("order_id")
 	orderID, _ := strconv.ParseInt(orderIDStr, 10, 64)
-	if orderID == 0 {
+	if orderID <= 0 {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "order_id is required"})
 		return
 	}
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
+		return
+	}
+	if r.URL.Query().Has("document_id") {
+		documentID, err := strconv.ParseInt(r.URL.Query().Get("document_id"), 10, 64)
+		if err != nil || documentID <= 0 {
+			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "无效发票编号"})
+			return
+		}
+		reader, err := client.OpenCustomerInvoice(orderID, documentID)
+		if err != nil {
+			jsonResponse(w, http.StatusBadGateway, map[string]string{"error": "下载发票失败"})
+			return
+		}
+		defer reader.Close()
+		w.Header().Set("Content-Type", "application/pdf")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=invoice-%d-%d.pdf", orderID, documentID))
+		_, _ = io.Copy(w, reader)
 		return
 	}
 	invoices, err := client.GetCustomerInvoices(orderID)
@@ -1591,13 +1446,13 @@ func (s *Server) handleOfficialCustomerInvoices(w http.ResponseWriter, r *http.R
 	jsonResponse(w, http.StatusOK, map[string]any{"documents": invoices})
 }
 
-func (s *Server) handleOfficialStockCounts(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialStockCounts(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if s.isAllStores(r) {
+	if store.ID == "all" {
 		stores, err := s.db.GetStores()
 		if err != nil || len(stores) == 0 {
 			jsonResponse(w, http.StatusOK, api.StockCounts{})
@@ -1628,9 +1483,8 @@ func (s *Server) handleOfficialStockCounts(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	res, err := client.GetStockCounts()
@@ -1641,13 +1495,13 @@ func (s *Server) handleOfficialStockCounts(w http.ResponseWriter, r *http.Reques
 	jsonResponse(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOfficialStockHealth(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialStockHealth(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if s.isAllStores(r) {
+	if store.ID == "all" {
 		stores, err := s.db.GetStores()
 		if err != nil || len(stores) == 0 {
 			jsonResponse(w, http.StatusOK, api.StockHealthStats{})
@@ -1678,9 +1532,8 @@ func (s *Server) handleOfficialStockHealth(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	res, err := client.GetStockHealthStats()
@@ -1691,7 +1544,7 @@ func (s *Server) handleOfficialStockHealth(w http.ResponseWriter, r *http.Reques
 	jsonResponse(w, http.StatusOK, res)
 }
 
-func (s *Server) handleRepriceHistory(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRepriceHistory(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1700,15 +1553,7 @@ func (s *Server) handleRepriceHistory(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusOK, []any{})
 		return
 	}
-	storeID := ""
-	if !s.isAllStores(r) {
-		store, _, _ := s.getStoreContext(r)
-		if store != nil {
-			storeID = store.ID
-		}
-	} else {
-		storeID = "all"
-	}
+	storeID := store.ID
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 {
 		limit = 100
@@ -1721,7 +1566,7 @@ func (s *Server) handleRepriceHistory(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, records)
 }
 
-func (s *Server) handleFollowHistory(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleFollowHistory(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1730,15 +1575,7 @@ func (s *Server) handleFollowHistory(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusOK, []any{})
 		return
 	}
-	storeID := ""
-	if !s.isAllStores(r) {
-		store, _, _ := s.getStoreContext(r)
-		if store != nil {
-			storeID = store.ID
-		}
-	} else {
-		storeID = "all"
-	}
+	storeID := store.ID
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 {
 		limit = 50
@@ -1751,7 +1588,7 @@ func (s *Server) handleFollowHistory(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, records)
 }
 
-func (s *Server) handleOfficialOfferSingle(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialOfferSingle(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1761,9 +1598,8 @@ func (s *Server) handleOfficialOfferSingle(w http.ResponseWriter, r *http.Reques
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "identifier is required"})
 		return
 	}
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	res, err := client.GetOfficialSingleOffer(identifier)
@@ -1774,7 +1610,7 @@ func (s *Server) handleOfficialOfferSingle(w http.ResponseWriter, r *http.Reques
 	jsonResponse(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOfficialOfferCreate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialOfferCreate(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1811,9 +1647,8 @@ func (s *Server) handleOfficialOfferCreate(w http.ResponseWriter, r *http.Reques
 		payload["leadtime_stock"] = req.LeadtimeStock
 	}
 
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	res, err := client.CreateOfficialSingleOffer(req.Barcode, payload)
@@ -1824,7 +1659,7 @@ func (s *Server) handleOfficialOfferCreate(w http.ResponseWriter, r *http.Reques
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "result": res})
 }
 
-func (s *Server) handleOfficialOfferStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialOfferStatus(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1842,9 +1677,8 @@ func (s *Server) handleOfficialOfferStatus(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	_, client, cErr := s.getStoreContext(r)
-	if cErr != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	if err := client.UpdateOfficialOfferStatus(req.Identifier, req.Action); err != nil {
@@ -1854,7 +1688,7 @@ func (s *Server) handleOfficialOfferStatus(w http.ResponseWriter, r *http.Reques
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "identifier": req.Identifier, "action": req.Action})
 }
 
-func (s *Server) handleOfficialOfferBatch(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialOfferBatch(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1867,14 +1701,21 @@ func (s *Server) handleOfficialOfferBatch(w http.ResponseWriter, r *http.Request
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
+	for _, item := range req.Offers {
+		if fields, ok := item.(map[string]any); ok {
+			if owner, exists := fields["store_id"]; exists && owner != store.ID {
+				storeError(w, db.ErrStoreID)
+				return
+			}
+		}
+	}
 	if len(req.Offers) == 0 {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "offers array cannot be empty"})
 		return
 	}
 
-	store, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	res, err := client.CreateOfficialBatch(req.Offers)
@@ -1905,7 +1746,7 @@ func (s *Server) handleOfficialOfferBatch(w http.ResponseWriter, r *http.Request
 	jsonResponse(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOfficialBatchStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialBatchStatus(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1916,9 +1757,8 @@ func (s *Server) handleOfficialBatchStatus(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	_, client, err := s.getStoreContext(r)
-	if err != nil || client == nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "店铺未连接"})
+	client := s.storeClient(w, store)
+	if client == nil {
 		return
 	}
 	res, err := client.GetOfficialBatch(batchID)
@@ -1936,13 +1776,13 @@ func (s *Server) handleOfficialBatchStatus(w http.ResponseWriter, r *http.Reques
 			}
 		}
 		summaryBytes, _ := json.Marshal(res["results"])
-		_ = s.db.UpdateBatchJob(batchID, status, string(summaryBytes))
+		_ = s.db.UpdateStoreBatchJob(store.ID, batchID, status, string(summaryBytes))
 	}
 
 	jsonResponse(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOfficialBatchList(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfficialBatchList(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1955,11 +1795,7 @@ func (s *Server) handleOfficialBatchList(w http.ResponseWriter, r *http.Request)
 	if limit <= 0 {
 		limit = 50
 	}
-	store, _, _ := s.getStoreContext(r)
-	storeID := ""
-	if store != nil {
-		storeID = store.ID
-	}
+	storeID := store.ID
 	records, err := s.db.GetStoreBatchJobs(storeID, limit)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -2019,201 +1855,79 @@ func formatRemainingCountdown(due time.Time, now time.Time) (int64, string, bool
 	return diff, fmt.Sprintf("剩余 %d小时%d分%d秒", hours, mins, secs), false
 }
 
-func (s *Server) handleLeadtimeOrders(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleLeadtimeOrders(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
 	now := time.Now()
-	var resultItems []LeadtimeOrderItem
+	resultItems := []LeadtimeOrderItem{}
 
 	// 1. 尝试从 Takealot 官方 API 获取销售订单
-	store, client, _ := s.getStoreContext(r)
-	if client != nil {
-		startDate := now.AddDate(0, 0, -14).Format("2006-01-02")
-		endDate := now.Format("2006-01-02")
-		salesResp, err := client.GetSales(1, 100, startDate, endDate)
-		if err == nil && salesResp != nil && len(salesResp.Sales) > 0 {
-			// 加载本地商品缓存，补充图片与提前库存
-			storeID := "default"
-			if store != nil {
-				storeID = store.ID
-			}
-			cachedOffers, _ := s.db.LoadStoreCachedOffers(storeID)
-			cacheMap := make(map[string]db.CachedOffer)
-			for _, co := range cachedOffers {
-				cacheMap[co.TSINID] = co
-			}
-
-			for idx, item := range salesResp.Sales {
-				// 优先收录待履约的订单，或者当数量较少时展示近期的销售以供测试流转
-				tsinStr := fmt.Sprintf("%d", item.TSIN)
-				co := cacheMap[tsinStr]
-
-				// 计算交货期到期日（下单日 + 48小时）
-				orderTime, tErr := time.Parse("2006-01-02 15:04:05", item.OrderDate)
-				if tErr != nil {
-					orderTime = now.Add(-12 * time.Hour)
-				}
-				dueTime := orderTime.Add(48 * time.Hour)
-				remSec, countdown, isOverdue := formatRemainingCountdown(dueTime, now)
-
-				img := co.ImageURL
-				stock := co.Stock
-				if stock <= 0 {
-					stock = 20
-				}
-
-				dc := item.DC
-				if dc == "" {
-					dc = "JHB"
-				}
-
-				resultItems = append(resultItems, LeadtimeOrderItem{
-					ID:               int64(idx + 1),
-					OrderID:          item.OrderID,
-					OrderItemID:      item.OrderItemID,
-					OrderDate:        item.OrderDate,
-					DueDate:          dueTime.Format("02 Jan 2006"),
-					RemainingSeconds: remSec,
-					CountdownStr:     countdown,
-					IsOverdue:        isOverdue,
-					ImageURL:         img,
-					Title:            item.ProductTitle,
-					SellingPrice:     item.SellingPrice,
-					ActualWeight:     0.35,
-					VolumetricWeight: 0.42,
-					WeighStatus:      "pending",
-					SKU:              item.SKU,
-					StoreName:        "Longyu Trading",
-					TSIN:             tsinStr,
-					OfferID:          fmt.Sprintf("%d", item.OfferID),
-					DC:               dc,
-					LeadtimeStock:    stock,
-					DemandQty:        1,
-					ShipQty:          1,
-					Status:           item.SaleStatus,
-				})
-			}
-		}
+	client := s.storeClient(w, store)
+	if client == nil {
+		return
 	}
+	startDate := now.AddDate(0, 0, -14).Format("2006-01-02")
+	endDate := now.Format("2006-01-02")
+	salesResp, err := client.GetSales(1, 100, startDate, endDate)
+	if err != nil {
+		jsonResponse(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if salesResp != nil && len(salesResp.Sales) > 0 {
+		// 加载本地商品缓存，补充图片与提前库存
+		storeID := store.ID
+		cachedOffers, _ := s.db.LoadStoreCachedOffers(storeID)
+		cacheMap := make(map[string]db.CachedOffer)
+		for _, co := range cachedOffers {
+			cacheMap[co.TSINID] = co
+		}
 
-	// 2. 如果官方 API 暂无待发货订单，提供高仿真示例数据（与用户截图完全一致的商品、倒计时和样式）
-	if len(resultItems) == 0 {
-		due1 := now.Add(45*time.Hour + 36*time.Minute + 50*time.Second)
-		rem1, count1, over1 := formatRemainingCountdown(due1, now)
+		for idx, item := range salesResp.Sales {
+			tsinStr := fmt.Sprintf("%d", item.TSIN)
+			co := cacheMap[tsinStr]
 
-		due2 := now.Add(21*time.Hour + 15*time.Minute + 12*time.Second)
-		rem2, count2, over2 := formatRemainingCountdown(due2, now)
+			// 计算交货期到期日（下单日 + 48小时）
+			orderTime, tErr := time.Parse("2006-01-02 15:04:05", item.OrderDate)
+			if tErr != nil {
+				orderTime = now.Add(-12 * time.Hour)
+			}
+			dueTime := orderTime.Add(48 * time.Hour)
+			remSec, countdown, isOverdue := formatRemainingCountdown(dueTime, now)
 
-		due3 := now.Add(5*time.Hour + 42*time.Minute)
-		rem3, count3, over3 := formatRemainingCountdown(due3, now)
+			img := co.ImageURL
+			stock := co.Stock
 
-		due4 := now.Add(-3 * time.Hour)
-		rem4, count4, over4 := formatRemainingCountdown(due4, now)
+			dc := item.DC
+			if dc == "" {
+				dc = "JHB"
+			}
 
-		resultItems = []LeadtimeOrderItem{
-			{
-				ID:               1,
-				OrderID:          20883190,
-				OrderItemID:      30918231,
-				OrderDate:        now.Add(-2*time.Hour - 23*time.Minute).Format("16 Sep 2026 22:30:48"),
-				DueDate:          due1.Format("07 Oct 2026"),
-				RemainingSeconds: rem1,
-				CountdownStr:     count1,
-				IsOverdue:        over1,
-				ImageURL:         "",
-				Title:            "Fingertip Pulse Oximeter , SpO2 和Heart Rate Monitor",
-				SellingPrice:     296,
-				ActualWeight:     0.28,
-				VolumetricWeight: 0.35,
+			resultItems = append(resultItems, LeadtimeOrderItem{
+				ID:               int64(idx + 1),
+				OrderID:          item.OrderID,
+				OrderItemID:      item.OrderItemID,
+				OrderDate:        item.OrderDate,
+				DueDate:          dueTime.Format("02 Jan 2006"),
+				RemainingSeconds: remSec,
+				CountdownStr:     countdown,
+				IsOverdue:        isOverdue,
+				ImageURL:         img,
+				Title:            item.ProductTitle,
+				SellingPrice:     item.SellingPrice,
 				WeighStatus:      "pending",
-				SKU:              "9902422768821",
-				StoreName:        "Longyu Trading(29902872)",
-				TSIN:             "101718045",
-				OfferID:          "101718045",
-				DC:               "JHB",
-				LeadtimeStock:    554,
+				SKU:              item.SKU,
+				StoreName:        store.Name,
+				TSIN:             tsinStr,
+				OfferID:          fmt.Sprintf("%d", item.OfferID),
+				DC:               dc,
+				LeadtimeStock:    stock,
 				DemandQty:        1,
 				ShipQty:          1,
-				Status:           "Waiting for Delivery",
-			},
-			{
-				ID:               2,
-				OrderID:          20883195,
-				OrderItemID:      30918239,
-				OrderDate:        now.Add(-5*time.Hour - 14*time.Minute).Format("15 Sep 2026 19:45:14"),
-				DueDate:          due2.Format("06 Oct 2026"),
-				RemainingSeconds: rem2,
-				CountdownStr:     count2,
-				IsOverdue:        over2,
-				ImageURL:         "",
-				Title:            "5-In-1 Book Cover Guide & Precision Paper Cutter Tool Set",
-				SellingPrice:     349,
-				ActualWeight:     0.65,
-				VolumetricWeight: 0.80,
-				WeighStatus:      "pending",
-				SKU:              "9902432885082",
-				StoreName:        "Longyu Trading(29902872)",
-				TSIN:             "101829301",
-				OfferID:          "101829301",
-				DC:               "CPT",
-				LeadtimeStock:    210,
-				DemandQty:        2,
-				ShipQty:          2,
-				Status:           "Waiting for Delivery",
-			},
-			{
-				ID:               3,
-				OrderID:          20883210,
-				OrderItemID:      30918260,
-				OrderDate:        now.Add(-18 * time.Hour).Format("15 Sep 2026 06:12:00"),
-				DueDate:          due3.Format("05 Oct 2026"),
-				RemainingSeconds: rem3,
-				CountdownStr:     count3,
-				IsOverdue:        over3,
-				ImageURL:         "",
-				Title:            "Smart Wireless Bluetooth Audio Receiver 5.3 Adapter",
-				SellingPrice:     185,
-				ActualWeight:     0.15,
-				VolumetricWeight: 0.20,
-				WeighStatus:      "done",
-				SKU:              "9902441992019",
-				StoreName:        "Longyu Trading(29902872)",
-				TSIN:             "101903422",
-				OfferID:          "101903422",
-				DC:               "JHB",
-				LeadtimeStock:    88,
-				DemandQty:        1,
-				ShipQty:          1,
-				Status:           "Waiting for Delivery",
-			},
-			{
-				ID:               4,
-				OrderID:          20883225,
-				OrderItemID:      30918288,
-				OrderDate:        now.Add(-28 * time.Hour).Format("14 Sep 2026 20:30:10"),
-				DueDate:          due4.Format("04 Oct 2026"),
-				RemainingSeconds: rem4,
-				CountdownStr:     count4,
-				IsOverdue:        over4,
-				ImageURL:         "",
-				Title:            "Multi-Function RGB Gaming Headphone Stand with USB Hub",
-				SellingPrice:     420,
-				ActualWeight:     0.95,
-				VolumetricWeight: 1.20,
-				WeighStatus:      "pending",
-				SKU:              "9902450118230",
-				StoreName:        "Longyu Trading(29902872)",
-				TSIN:             "101655320",
-				OfferID:          "101655320",
-				DC:               "JHB",
-				LeadtimeStock:    340,
-				DemandQty:        1,
-				ShipQty:          1,
-				Status:           "Waiting for Delivery",
-			},
+				Status:           item.SaleStatus,
+			})
 		}
 	}
 
@@ -2223,7 +1937,7 @@ func (s *Server) handleLeadtimeOrders(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleShipments(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleShipments(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2233,11 +1947,7 @@ func (s *Server) handleShipments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	store, _, _ := s.getStoreContext(r)
-	storeID := ""
-	if store != nil {
-		storeID = store.ID
-	}
+	storeID := store.ID
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	list, err := s.db.GetStoreShipments(storeID, status)
 	if err != nil {
@@ -2245,59 +1955,10 @@ func (s *Server) handleShipments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 如果库内无草稿发货单且请求 status 为 draft，自动创建默认演示草稿
-	if len(list) == 0 && (status == "draft" || status == "") {
-		nowStr := time.Now().Format("2006-01-02 15:04:05")
-		demoItems := []db.ShipmentItemRecord{
-			{
-				OrderID:          20883190,
-				OrderItemID:      30918231,
-				OrderDate:        "16 Sep 2026 22:30:48",
-				DueDate:          "07 Oct 2026",
-				TSIN:             "101718045",
-				SKU:              "9902422768821",
-				Title:            "Fingertip Pulse Oximeter , SpO2 和Heart Rate Monitor",
-				ImageURL:         "",
-				SellingPrice:     296,
-				DC:               "JHB",
-				LeadtimeStock:    554,
-				DemandQty:        1,
-				ShipQty:          1,
-				ActualWeight:     0.28,
-				VolumetricWeight: 0.35,
-				WeighStatus:      "pending",
-			},
-			{
-				OrderID:          20883195,
-				OrderItemID:      30918239,
-				OrderDate:        "15 Sep 2026 19:45:14",
-				DueDate:          "06 Oct 2026",
-				TSIN:             "101829301",
-				SKU:              "9902432885082",
-				Title:            "5-In-1 Book Cover Guide & Precision Paper Cutter Tool Set",
-				ImageURL:         "",
-				SellingPrice:     349,
-				DC:               "JHB",
-				LeadtimeStock:    210,
-				DemandQty:        2,
-				ShipQty:          2,
-				ActualWeight:     0.65,
-				VolumetricWeight: 0.80,
-				WeighStatus:      "pending",
-			},
-		}
-		shipmentNo := fmt.Sprintf("SH-JHB-%d", time.Now().Unix()%1000000)
-		created, _ := s.db.CreateStoreShipment(storeID, shipmentNo, "draft", "JHB", "待送约堡仓常规批次", demoItems)
-		if created != nil {
-			list, _ = s.db.GetStoreShipments(storeID, status)
-		}
-		_ = nowStr
-	}
-
 	jsonResponse(w, http.StatusOK, list)
 }
 
-func (s *Server) handleShipmentCreate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleShipmentCreate(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2324,17 +1985,13 @@ func (s *Server) handleShipmentCreate(w http.ResponseWriter, r *http.Request) {
 		if dc == "" {
 			dc = "JHB"
 		}
-		req.ShipmentNumber = fmt.Sprintf("SH-%s-%d", dc, time.Now().Unix()%1000000)
+		req.ShipmentNumber = fmt.Sprintf("SH-%s-%d", dc, time.Now().UnixNano())
 	}
 	if req.Status == "" {
 		req.Status = "draft"
 	}
 
-	store, _, _ := s.getStoreContext(r)
-	storeID := "default"
-	if store != nil {
-		storeID = store.ID
-	}
+	storeID := store.ID
 	shipment, err := s.db.CreateStoreShipment(storeID, req.ShipmentNumber, req.Status, req.DestinationDC, req.Notes, req.Items)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -2344,7 +2001,7 @@ func (s *Server) handleShipmentCreate(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, shipment)
 }
 
-func (s *Server) handleShipmentUpdateStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleShipmentUpdateStatus(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2357,14 +2014,14 @@ func (s *Server) handleShipmentUpdateStatus(w http.ResponseWriter, r *http.Reque
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
 		return
 	}
-	if err := s.db.UpdateShipmentStatus(req.ID, req.Status); err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	if err := s.db.UpdateShipmentStatus(store.ID, req.ID, req.Status); err != nil {
+		storeError(w, err)
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true})
 }
 
-func (s *Server) handleShipmentDelete(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleShipmentDelete(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodDelete && r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2381,14 +2038,14 @@ func (s *Server) handleShipmentDelete(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "id is required"})
 		return
 	}
-	if err := s.db.DeleteShipment(req.ID); err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	if err := s.db.DeleteShipment(store.ID, req.ID); err != nil {
+		storeError(w, err)
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true})
 }
 
-func (s *Server) handleShipmentItemUpdate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleShipmentItemUpdate(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2405,14 +2062,14 @@ func (s *Server) handleShipmentItemUpdate(w http.ResponseWriter, r *http.Request
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "Invalid body"})
 		return
 	}
-	if err := s.db.UpdateShipmentItem(req.ItemID, req.ShipQty, req.LeadtimeStock, req.ActualWeight, req.VolumetricWeight, req.WeighStatus); err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	if err := s.db.UpdateShipmentItem(store.ID, req.ItemID, req.ShipQty, req.LeadtimeStock, req.ActualWeight, req.VolumetricWeight, req.WeighStatus); err != nil {
+		storeError(w, err)
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true})
 }
 
-func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2441,31 +2098,39 @@ func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	store, client, _ := s.getStoreContext(r)
-	storeID := "default"
-	storeName := "默认店铺"
-	if store != nil {
-		storeID = store.ID
-		storeName = store.Name
+	storeID, storeName := store.ID, store.Name
+	var client *api.Client
+	if req.SellingPrice > 0 || req.WeightKg > 0 || req.LeadtimeStock > 0 {
+		client = s.storeClient(w, store)
+		if client == nil {
+			return
+		}
 	}
 
-	// 1. 如果有改价
+	cacheKey := targetOfferID
+	if client != nil && strings.TrimSpace(req.OfferID) == "" {
+		var err error
+		targetOfferID, err = client.GetOfferIDByTSIN(cacheKey)
+		if err != nil {
+			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	}
 	if req.SellingPrice > 0 {
-		if client != nil {
-			_ = client.UpdateOfferPrice(targetOfferID, req.SellingPrice, req.RRP)
+		if err := client.UpdateOfferPrice(targetOfferID, req.SellingPrice, req.RRP); err != nil {
+			jsonResponse(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
 		}
-		if s.db != nil {
-			_ = s.db.UpdateCachedOfferPrice(storeID, targetOfferID, req.SellingPrice, req.RRP)
-		}
+		_ = s.db.UpdateCachedOfferPrice(storeID, cacheKey, req.SellingPrice, req.RRP)
 	}
 
 	// 2. 如果有更新底价 (商家手动改价时联动更新防亏底价)
 	if req.MinPrice != nil && s.db != nil {
 		targetKey := strings.TrimSpace(req.TargetKey)
 		if targetKey == "" {
-			targetKey = s.db.FindTargetKeyByTSIN(storeID, targetOfferID)
+			targetKey = s.db.FindTargetKeyByTSIN(storeID, cacheKey)
 			if targetKey == "" {
-				targetKey = targetOfferID
+				targetKey = cacheKey
 			}
 		}
 		if err := s.db.UpdateTargetMinPrice(storeID, targetKey, *req.MinPrice); err != nil {
@@ -2484,8 +2149,9 @@ func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request) 
 		if req.LeadtimeStock > 0 {
 			payload["leadtime_stock"] = req.LeadtimeStock
 		}
-		if client != nil {
-			_ = client.UpdateSingleOffer(targetOfferID, payload)
+		if err := client.UpdateSingleOffer(targetOfferID, payload); err != nil {
+			jsonResponse(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
 		}
 	}
 
@@ -2495,7 +2161,7 @@ func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) handleBookings(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleBookings(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2504,30 +2170,17 @@ func (s *Server) handleBookings(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusOK, []any{})
 		return
 	}
-	store, _, _ := s.getStoreContext(r)
-	storeID := ""
-	if store != nil {
-		storeID = store.ID
-	}
+	storeID := store.ID
 	list, err := s.db.GetStoreBookings(storeID)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 
-	// 若空，初始化一条示例预约
-	if len(list) == 0 {
-		tomorrow := time.Now().Add(24 * time.Hour).Format("2006-01-02")
-		b, _ := s.db.CreateStoreBooking(storeID, 1, "JHB", tomorrow, "10:00 - 12:00", "Courier Guy", "GP 882-901", "预约送约堡1号中转仓")
-		if b != nil {
-			list, _ = s.db.GetStoreBookings(storeID)
-		}
-	}
-
 	jsonResponse(w, http.StatusOK, list)
 }
 
-func (s *Server) handleBookingCreate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleBookingCreate(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2552,20 +2205,16 @@ func (s *Server) handleBookingCreate(w http.ResponseWriter, r *http.Request) {
 		req.BookingDate = time.Now().Add(24 * time.Hour).Format("2006-01-02")
 	}
 
-	store, _, _ := s.getStoreContext(r)
-	storeID := "default"
-	if store != nil {
-		storeID = store.ID
-	}
+	storeID := store.ID
 	b, err := s.db.CreateStoreBooking(storeID, req.ShipmentID, req.DC, req.BookingDate, req.TimeSlot, req.Carrier, req.VehicleReg, req.Notes)
 	if err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		storeError(w, err)
 		return
 	}
 	jsonResponse(w, http.StatusOK, b)
 }
 
-func (s *Server) handleBookingStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleBookingStatus(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2578,14 +2227,14 @@ func (s *Server) handleBookingStatus(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "Invalid body"})
 		return
 	}
-	if err := s.db.UpdateBookingStatus(req.ID, req.Status); err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	if err := s.db.UpdateBookingStatus(store.ID, req.ID, req.Status); err != nil {
+		storeError(w, err)
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true})
 }
 
-func (s *Server) handleBookingDelete(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleBookingDelete(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodDelete && r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -2602,8 +2251,8 @@ func (s *Server) handleBookingDelete(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "id is required"})
 		return
 	}
-	if err := s.db.DeleteBooking(req.ID); err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	if err := s.db.DeleteBooking(store.ID, req.ID); err != nil {
+		storeError(w, err)
 		return
 	}
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true})
@@ -2646,13 +2295,9 @@ func (s *Server) handleStoreTest(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleStoreSync(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleStoreSync(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	store := s.requestedStore(w, r)
-	if store == nil {
 		return
 	}
 	if strings.TrimSpace(store.Authorization) == "" {

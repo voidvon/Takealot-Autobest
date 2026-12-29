@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
-import { api, setActiveStoreId } from './api/client'
+import { api } from './api/client'
+import { WorkspaceProvider } from './api/workspace'
 import type { AccountStatus, StoreSummary, UpdateInfo } from './types'
 import { workspaceRoute } from './lib/routes'
 import { ManagementCenter } from './components/management/ManagementCenter'
@@ -32,7 +33,7 @@ export function App() {
   useEffect(() => {
     const syncRoute = () => {
       const next = workspaceRoute(window.location.hash)
-      setActiveStoreId(next?.id ?? '')
+      setEditor(null)
       setRoute(next)
     }
     syncRoute()
@@ -186,24 +187,24 @@ export function App() {
           onEdit={setEditor}
         />
       ) : stores && (route.id === 'all' || stores.some(store => store.id === route.id)) ? (
-        <Suspense fallback={<p className="m-auto" role="status">正在加载工作台…</p>}>
-          <Workspace
-            key={route.id}
-            currentStoreId={route.id}
-            activeTab={route.tab}
-            stores={stores}
-            refreshList={loadStores}
-            accountStatus={accountStatus}
-            version={version}
-            updateInfo={updateInfo}
-            darkMode={darkMode}
-            onToggleDarkMode={toggleDarkMode}
-            onOpenAccount={openAccount}
-            onOpenUpdate={openUpdate}
-            onCheckUpdate={() => checkForUpdate(true)}
-            onCreate={openCreate}
-          />
-        </Suspense>
+        <WorkspaceProvider key={route.id} id={route.id}>
+          <Suspense fallback={<p className="m-auto" role="status">正在加载工作台…</p>}>
+            <Workspace
+              activeTab={route.tab}
+              stores={stores}
+              refreshList={loadStores}
+              accountStatus={accountStatus}
+              version={version}
+              updateInfo={updateInfo}
+              darkMode={darkMode}
+              onToggleDarkMode={toggleDarkMode}
+              onOpenAccount={openAccount}
+              onOpenUpdate={openUpdate}
+              onCheckUpdate={() => checkForUpdate(true)}
+              onCreate={openCreate}
+            />
+          </Suspense>
+        </WorkspaceProvider>
       ) : (
         <main className="m-auto text-center space-y-3">
           <p role="status">{listError || (stores ? '店铺不存在或已移除' : '正在加载店铺…')}</p>

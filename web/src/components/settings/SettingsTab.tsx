@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { api } from '../../api/client'
+import { useWorkspaceApi } from '../../api/workspace'
 import type { Store, SystemConfig } from '../../types'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '../ui/card'
 import { Button } from '../ui/button'
@@ -41,6 +41,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onOpenUpdate,
   onCheckUpdate,
 }) => {
+  const api = useWorkspaceApi()
   const [editingStore, setEditingStore] = useState<Store | null>(null)
   const [isEditOpen, setIsEditOpen] = useState(false)
 
@@ -140,9 +141,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       if (res.success) {
         setIsEditOpen(false)
         await onRefreshStores()
+        if (api.signal.aborted) return
         toast.success('店铺配置更新成功！')
       }
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('更新店铺失败', err.message)
     } finally {
       setSavingStore(false)
@@ -160,11 +163,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     try {
       const res = await api.deleteStore(store.id)
       if (res.success) {
-        await onRefreshStores()
         toast.success('店铺已成功删除', store.name)
         window.location.hash = '#/'
       }
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('删除店铺失败', err.message)
     }
   }
@@ -179,6 +182,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         toast.error(`店铺 [${store.name}] 连接测试失败`, res.message)
       }
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('测试异常', err.message)
     } finally {
       setTestingStoreId(null)
@@ -191,9 +195,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       const res = await api.syncStoreName(store.id)
       if (res.success) {
         await onRefreshStores()
+        if (api.signal.aborted) return
         toast.success('官方店铺名已同步', res.name)
       }
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('同步官方名称失败', err.message)
     } finally {
       setSyncingStoreId(null)
@@ -204,8 +210,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     try {
       await api.updateStore({ id: store.id, is_active: isActive })
       await onRefreshStores()
+      if (api.signal.aborted) return
       toast.info(`店铺 [${store.name}] 已${isActive ? '加入' : '退出'}批量巡检`)
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('更新店铺状态失败', err.message)
     }
   }
@@ -218,9 +226,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       const res = await api.updateConfig(activeForm)
       if (res.success) {
         await onRefreshStores()
+        if (api.signal.aborted) return
         toast.success('店铺参数已成功保存并立即生效！')
       }
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('保存失败', err.message)
     } finally {
       setSavingActive(false)

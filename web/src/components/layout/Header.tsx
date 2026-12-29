@@ -41,6 +41,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenUpdate,
 }) => {
 
+  const overview = currentStoreId === 'all'
   const handleDoubleClick = () => {
     const rt = (window as any).runtime
     if (typeof rt?.WindowToggleMaximise === 'function') {
@@ -57,14 +58,14 @@ export const Header: React.FC<HeaderProps> = ({
       <div className="flex h-14 items-center justify-between px-4 sm:px-6">
         {/* Brand & Workspace info */}
         <div
-          className="flex items-center gap-3 min-w-0"
+          className="flex items-center gap-2 min-w-0"
           style={{ '--wails-draggable': 'no-drag', WebkitAppRegion: 'no-drag' } as React.CSSProperties}
         >
           {/* In-page Window Controls (Traffic Lights) */}
           <WindowControls />
 
-          <Button asChild variant="ghost" size="sm" className="px-2" title="返回全部 Takealot">
-            <a href="#/"><ArrowLeft /><span className="hidden sm:inline">管理中心</span></a>
+          <Button asChild variant="ghost" size="sm" className="px-2" title="返回全部 Takealot" aria-label="返回全部 Takealot">
+            <a href="#/"><ArrowLeft /><span className="hidden sm:inline">返回全部 Takealot</span></a>
           </Button>
           <div className="flex items-center gap-2 min-w-0">
             <h1 className="font-semibold text-sm text-foreground tracking-tight hidden 2xl:inline truncate">
@@ -92,8 +93,8 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
 
           {/* Multi-Store Switcher */}
-          {stores.length > 0 && onSelectStore && onOpenAddStore && (
-            <div className="pl-1 sm:pl-2 sm:border-l sm:border-border/60 shrink-0">
+          {onSelectStore && onOpenAddStore && (
+            <div className="pl-1 sm:pl-2 sm:border-l sm:border-border/60 min-w-0">
               <StoreSwitcher
                 stores={stores}
                 currentStoreId={currentStoreId}
@@ -156,7 +157,7 @@ export const Header: React.FC<HeaderProps> = ({
                 className="gap-1.5 text-xs h-8"
               >
                 <Play className="h-3 w-3 fill-current" />
-                <span>启动巡检</span>
+                <span>{overview ? '批量启动巡检' : '启动巡检'}</span>
               </Button>
             ) : (
               <>
@@ -170,12 +171,12 @@ export const Header: React.FC<HeaderProps> = ({
                   {status.is_paused ? (
                     <>
                       <Play className="h-3 w-3 fill-current" />
-                      <span>恢复</span>
+                      <span>{overview ? '全部恢复' : '恢复'}</span>
                     </>
                   ) : (
                     <>
                       <Pause className="h-3 w-3 fill-current" />
-                      <span>暂停</span>
+                      <span>{overview ? '切换全部暂停状态' : '暂停'}</span>
                     </>
                   )}
                 </Button>
@@ -187,7 +188,7 @@ export const Header: React.FC<HeaderProps> = ({
                   className="gap-1.5 text-xs h-8"
                 >
                   <Square className="h-3 w-3 fill-current" />
-                  <span>停止</span>
+                  <span>{overview ? '全部停止' : '停止'}</span>
                 </Button>
               </>
             )}

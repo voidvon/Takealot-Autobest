@@ -302,7 +302,7 @@ func TestManualMinPriceUpdateUsesOwningStore(t *testing.T) {
 	for _, price := range []int{225, 0} {
 		payload, _ := json.Marshal(map[string]any{"tsin_id": "12345", "store_id": "branch", "min_price": price})
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8000/api/official/offers/update", bytes.NewReader(payload))
-		req.Header.Set("X-Store-Id", "all")
+		req.Header.Set("X-Store-Id", "branch")
 		w := httptest.NewRecorder()
 		// Success without seller credentials proves a min-only edit makes no upstream request.
 		srv.Handler().ServeHTTP(w, req)

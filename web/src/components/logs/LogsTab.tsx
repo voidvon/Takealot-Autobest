@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { api } from '../../api/client'
+import { useWorkspaceApi } from '../../api/workspace'
 import type { LogEntry } from '../../types'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '../ui/card'
 import { Button } from '../ui/button'
@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 
 export const LogsTab: React.FC = () => {
+  const api = useWorkspaceApi()
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [levelFilter, setLevelFilter] = useState<'ALL' | 'SUCCESS' | 'INFO' | 'WARN' | 'ERROR'>('ALL')
   const [searchQuery, setSearchQuery] = useState('')
@@ -39,7 +40,7 @@ export const LogsTab: React.FC = () => {
   useEffect(() => {
     let eventSource: EventSource | null = null
     try {
-      eventSource = new EventSource('/api/logs/stream')
+      eventSource = new EventSource(`/api/logs/stream?store_id=${encodeURIComponent(api.storeId)}`)
       eventSource.onopen = () => setConnected(true)
       eventSource.onerror = () => setConnected(false)
 

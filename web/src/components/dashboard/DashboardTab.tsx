@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api, getActiveStoreId } from '../../api/client'
+import { useWorkspaceApi } from '../../api/workspace'
 import type { SalesSummaryItem, StockCounts, StockHealthStats, OfferViewModel } from '../../types'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '../ui/card'
 import { Button } from '../ui/button'
@@ -25,13 +25,16 @@ interface DashboardTabProps {
   onNavigate: (tab: any) => void
   onStartReprice: () => void
   isRunning: boolean
+  isPaused: boolean
 }
 
 export const DashboardTab: React.FC<DashboardTabProps> = ({
   onNavigate,
   onStartReprice,
   isRunning,
+  isPaused,
 }) => {
+  const api = useWorkspaceApi()
   const [loading, setLoading] = useState(true)
   const [salesSummary, setSalesSummary] = useState<SalesSummaryItem[]>([])
   const [totalOffers, setTotalOffers] = useState<number>(0)
@@ -50,7 +53,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         api.getOffers(),
       ])
 
-      if (summaryRes.status === 'fulfilled') setSalesSummary(summaryRes.value)
+      if (api.signal.aborted) return
+      if (summaryRes.status === 'fulfilled') setSalesSummary(summaryRes.value || [])
       if (countRes.status === 'fulfilled') setTotalOffers(countRes.value.count)
       if (stockRes.status === 'fulfilled') setStockCounts(stockRes.value)
       if (healthRes.status === 'fulfilled') setStockHealth(healthRes.value)
@@ -106,7 +110,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">
               控制中心概览
             </h2>
-            {getActiveStoreId() === 'all' && (
+            {api.overview && (
               <Badge variant="outline" className="bg-primary/10 text-primary border-primary/20 text-xs gap-1 font-normal py-0.5">
                 <Globe className="h-3 w-3" />
                 <span>全店铺聚合看板</span>
@@ -128,7 +132,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             <RefreshCw className="h-3.5 w-3.5" />
             <span>刷新数据</span>
           </Button>
-          {!isRunning ? (
+          {!isRunning && !api.overview ? (
             <Button
               variant="default"
               size="sm"
@@ -139,8 +143,8 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               <span>启动自动抢占</span>
             </Button>
           ) : (
-            <Badge variant="success" dot className="py-1 px-3">
-              巡检中
+            <Badge variant={isRunning && !isPaused ? 'success' : 'secondary'} dot className="py-1 px-3">
+              {isPaused ? '已暂停' : isRunning ? '巡检中' : '已停止'}
             </Badge>
           )}
         </div>

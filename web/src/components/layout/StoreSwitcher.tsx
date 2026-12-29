@@ -41,17 +41,18 @@ export const StoreSwitcher: React.FC<StoreSwitcherProps> = ({
           variant="outline"
           size="sm"
           role="combobox"
-          aria-label="选择店铺"
-          className="h-8 gap-2 px-2.5 max-w-[200px] sm:max-w-[260px] text-xs font-normal border-border/80 hover:bg-muted/60"
+          aria-label={isAll ? '跨店汇总，选择店铺' : `${currentStore?.name} 工作台，选择店铺`}
+          title={currentStore ? `${currentStore.name} · ${currentStore.group || '未分组'} · ${currentStore.id}` : '跨店汇总'}
+          className="h-8 gap-2 px-2.5 max-w-full sm:w-auto text-xs font-normal border-border/80 hover:bg-muted/60"
         >
-          <div className="flex items-center gap-1.5 min-w-0 truncate">
+          <div className="flex items-center gap-1.5 min-w-0 max-w-[220px] truncate">
             {isAll ? (
               <Globe className="h-3.5 w-3.5 shrink-0 text-primary" />
             ) : (
               <StoreIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
             )}
             <span className="truncate font-medium text-foreground">
-              {isAll ? `全部店铺 (${stores.length})` : (currentStore ? currentStore.name : '选择店铺')}
+              {isAll ? `跨店汇总 (${stores.length})` : (currentStore ? currentStore.name : '选择店铺')}
             </span>
           </div>
           {(isAll ? runningCount > 0 : currentStore?.status.is_running && !currentStore.status.is_paused) && (
@@ -75,10 +76,10 @@ export const StoreSwitcher: React.FC<StoreSwitcherProps> = ({
             </div>
             <div className="flex flex-col min-w-0">
               <span className="text-xs font-medium truncate">
-                全部店铺 (All Stores)
+                跨店汇总
               </span>
               <span className="text-[10px] text-muted-foreground truncate font-mono">
-                汇总聚合 • 共 {stores.length} 个店铺
+                共 {stores.length} 个店铺
               </span>
             </div>
           </div>

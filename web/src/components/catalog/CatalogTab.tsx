@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { api } from '../../api/client'
+import { useWorkspaceApi } from '../../api/workspace'
 import type { OfficialOfferItem, Store } from '../../types'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '../ui/card'
 import { Button } from '../ui/button'
@@ -40,6 +40,7 @@ export interface CatalogTabProps {
 }
 
 export const CatalogTab: React.FC<CatalogTabProps> = ({ currentStore }) => {
+  const api = useWorkspaceApi()
   const storeRatio = currentStore?.min_price_ratio && currentStore.min_price_ratio > 0 ? currentStore.min_price_ratio : 2.0
 
   const [loading, setLoading] = useState(false)
@@ -119,6 +120,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({ currentStore }) => {
       setTotal(res.total_results || 0)
       setPage(res.page_number || targetPage)
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('获取官方商品目录失败', err.message)
     } finally {
       setLoading(false)
@@ -152,6 +154,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({ currentStore }) => {
       setEditOffer({ open: false })
       loadOffers(page)
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('更新失败', err.message)
     } finally {
       setEditOffer((prev) => ({ ...prev, saving: false }))
@@ -180,6 +183,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({ currentStore }) => {
       )
       toast.success(isCurrentlyDisabled ? '商品已重新上架' : '商品已停用下架')
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('操作失败', err.message)
     } finally {
       setStatusLoadingId(null)
@@ -195,6 +199,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({ currentStore }) => {
       const res = await api.getOfficialSingleOffer(identifier)
       setInspectModal((prev) => ({ ...prev, loading: false, result: res }))
     } catch (err: any) {
+      if (api.signal.aborted) return
       setInspectModal((prev) => ({ ...prev, loading: false, error: err.message }))
     }
   }
@@ -229,6 +234,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({ currentStore }) => {
       })
       loadOffers(1)
     } catch (err: any) {
+      if (api.signal.aborted) return
       toast.error('创建 Offer 失败', err.message)
     } finally {
       setCreateModal((prev) => ({ ...prev, submitting: false }))

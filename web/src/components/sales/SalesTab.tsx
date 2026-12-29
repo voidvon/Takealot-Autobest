@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react'
-import { api } from '../../api/client'
+import React, { useState, useEffect, useMemo, useRef } from 'react'
+import { useWorkspaceApi } from '../../api/workspace'
 import type {
   SaleItem,
   OrderRecord,
@@ -48,10 +48,10 @@ import {
 
 type MainTab = 'leadtime' | 'draft' | 'confirmed' | 'shipped' | 'bookings' | 'history' | 'orders'
 
-export const SalesTab: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<MainTab>('draft')
+export const SalesTab: React.FC<{ storeName?: string }> = ({ storeName }) => {
+  const api = useWorkspaceApi()
+  const [activeTab, setActiveTab] = useState<MainTab>(api.overview ? 'orders' : 'draft')
   const [loading, setLoading] = useState(false)
-  const [syncStatusMsg, setSyncStatusMsg] = useState<string | null>('正在同步草稿发货单 任务已受理，正在排队。')
 
   // 本地实时心跳与加载时间戳
   const [loadedAt, setLoadedAt] = useState(() => Date.now())
@@ -117,9 +117,12 @@ export const SalesTab: React.FC = () => {
     notes: '',
   })
 
+  const invoiceRequest = useRef(0)
   const [invoiceModal, setInvoiceModal] = useState<{
     open: boolean
     orderId?: number
+    owner?: string
+    storeName?: string
     invoices: InvoiceDocument[]
     loading?: boolean
   }>({ open: false, invoices: [] })
@@ -132,6 +135,7 @@ export const SalesTab: React.FC = () => {
       setLeadtimeOrders(res.items || [])
       setLoadedAt(Date.now())
     } catch (e: any) {
+      if (api.signal.aborted) return
       console.error('加载交货期订单失败', e)
     } finally {
       setLoading(false)
@@ -145,6 +149,7 @@ export const SalesTab: React.FC = () => {
       const res = await api.getShipments()
       setShipments(res || [])
     } catch (e: any) {
+      if (api.signal.aborted) return
       console.error('加载发货单失败', e)
     } finally {
       setLoading(false)
@@ -158,6 +163,7 @@ export const SalesTab: React.FC = () => {
       const res = await api.getBookings()
       setBookings(res || [])
     } catch (e: any) {
+      if (api.signal.aborted) return
       console.error('加载送仓预约失败', e)
     } finally {
       setLoading(false)
@@ -176,6 +182,7 @@ export const SalesTab: React.FC = () => {
       setSales(res.sales || [])
       setSalesTotal(res.page_summary?.total || 0)
     } catch (err: any) {
+      if (api.signal.aborted) return
       console.error('获取销售明细失败', err)
     } finally {
       setLoading(false)
@@ -193,6 +200,7 @@ export const SalesTab: React.FC = () => {
       setOrders(res.orders || [])
       setOrdersTotal(res.page_summary?.total || 0)
     } catch (err: any) {
+      if (api.signal.aborted) return
       console.error('获取订单列表失败', err)
     } finally {
       setLoading(false)
@@ -201,13 +209,14 @@ export const SalesTab: React.FC = () => {
 
   // Initial and reactive fetch
   useEffect(() => {
+    if (api.overview) return
     loadLeadtimeOrders()
     loadShipments()
     loadBookings()
   }, [])
 
   useEffect(() => {
-    if (activeTab === 'history') loadSales()
+    if (!api.overview && activeTab === 'history') loadSales()
     if (activeTab === 'orders') loadOrders()
   }, [activeTab, daysRange])
 
@@ -251,18 +260,19 @@ export const SalesTab: React.FC = () => {
   }
 
   // Row operations
-  const handleUpdateItemQty = async (itemId: number, newQty: number, newStock: number) => {
+  const handleUpdateItemQty = async (item: ShipmentItemRecord, newQty: number, newStock: number) => {
     try {
       await api.updateShipmentItem({
-        item_id: itemId,
+        item_id: item.id,
         ship_qty: newQty,
         leadtime_stock: newStock,
-        actual_weight: 0.28,
-        volumetric_weight: 0.35,
-        weigh_status: 'pending',
+        actual_weight: item.actual_weight,
+        volumetric_weight: item.volumetric_weight,
+        weigh_status: item.weigh_status,
       })
       loadShipments()
     } catch (e: any) {
+      if (api.signal.aborted) return
       toast.error('更新数量失败', e.message)
     }
   }
@@ -275,7 +285,7 @@ export const SalesTab: React.FC = () => {
         tsin: weighModal.item.tsin,
         weight_kg: weighModal.actualWeight,
       })
-      if ('id' in weighModal.item && weighModal.item.id) {
+      if (activeTab === 'draft' && weighModal.item.id) {
         await api.updateShipmentItem({
           item_id: weighModal.item.id,
           ship_qty: weighModal.item.ship_qty || 1,
@@ -290,6 +300,7 @@ export const SalesTab: React.FC = () => {
       loadShipments()
       loadLeadtimeOrders()
     } catch (e: any) {
+      if (api.signal.aborted) return
       toast.error('保存重量失败', e.message)
     }
   }
@@ -308,6 +319,7 @@ export const SalesTab: React.FC = () => {
       loadShipments()
       loadLeadtimeOrders()
     } catch (e: any) {
+      if (api.signal.aborted) return
       toast.error('改价失败', e.message)
     }
   }
@@ -321,6 +333,7 @@ export const SalesTab: React.FC = () => {
       loadShipments()
       setActiveTab('confirmed')
     } catch (e: any) {
+      if (api.signal.aborted) return
       toast.error('确认失败', e.message)
     }
   }
@@ -333,6 +346,7 @@ export const SalesTab: React.FC = () => {
       loadShipments()
       setActiveTab('shipped')
     } catch (e: any) {
+      if (api.signal.aborted) return
       toast.error('操作失败', e.message)
     }
   }
@@ -354,134 +368,135 @@ export const SalesTab: React.FC = () => {
       loadBookings()
       setActiveTab('bookings')
     } catch (e: any) {
+      if (api.signal.aborted) return
       toast.error('创建预约失败', e.message)
     }
   }
 
   // Invoices modal handler
-  const handleViewInvoice = async (orderId: number) => {
-    setInvoiceModal({ open: true, orderId, invoices: [], loading: true })
+  const handleViewInvoice = async (order: OrderRecord) => {
+    const sequence = ++invoiceRequest.current
+    const selected = { open: true, orderId: order.order_id, owner: order.store_id, storeName: order.store_name }
+    setInvoiceModal({ ...selected, invoices: [], loading: true })
     try {
-      const res = await api.getOfficialCustomerInvoices(orderId)
-      setInvoiceModal({ open: true, orderId, invoices: res.documents || [], loading: false })
+      const res = await api.getOfficialCustomerInvoices(order.order_id, order.store_id)
+      if (sequence === invoiceRequest.current) setInvoiceModal({ ...selected, invoices: res.documents || [] })
     } catch (err: any) {
+      if (api.signal.aborted || sequence !== invoiceRequest.current) return
       toast.error('获取发票失败', err.message)
       setInvoiceModal({ open: false, invoices: [] })
     }
   }
 
+  const downloadInvoice = async (invoice: InvoiceDocument) => {
+    if (!invoiceModal.orderId) return
+    try {
+      const pdf = await api.downloadInvoice(invoiceModal.orderId, invoice.document_id, invoiceModal.owner)
+      const url = URL.createObjectURL(pdf)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = invoice.file_name || `invoice-${invoiceModal.orderId}-${invoice.document_id}.pdf`
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 30000)
+    } catch (err: any) {
+      if (!api.signal.aborted) toast.error('下载发票失败', err.message)
+    }
+  }
+
   return (
     <div className="space-y-4 animate-in fade-in duration-200">
-      {/* 顶部排队同步任务横幅 (对标用户截图) */}
-      {syncStatusMsg && (
-        <div className="flex items-center justify-between px-4 py-2.5 bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/60 rounded-md text-sky-900 dark:text-sky-200 shadow-sm transition-all">
-          <div className="flex items-center gap-3">
-            <div className="h-2 w-2 rounded-full bg-sky-500 animate-ping" />
-            <div className="text-xs">
-              <span className="font-semibold">{syncStatusMsg.split(' ')[0]}</span>
-              <span className="text-muted-foreground ml-2">{syncStatusMsg.split(' ')[1] || '任务已受理，正在排队。'}</span>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <RefreshCw className="h-4 w-4 animate-spin text-sky-600 dark:text-sky-400" />
-            <button
-              onClick={() => setSyncStatusMsg(null)}
-              className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline ml-2"
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* 主 Tab 导航栏 (完全还原截图中的 5 大核心 Tab) */}
       <div className="border-b border-border/80 flex items-center justify-between pb-0">
         <div className="flex items-center gap-6 text-sm font-medium">
-          <button
-            onClick={() => setActiveTab('leadtime')}
-            className={`pb-2.5 border-b-2 transition-colors relative ${
-              activeTab === 'leadtime'
-                ? 'border-primary text-primary font-semibold'
-                : 'border-transparent text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            交货期订单
-            {leadtimeOrders.length > 0 && (
-              <span className="ml-1.5 px-1.5 py-0.2 bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 rounded-full text-[10px] font-bold">
-                {leadtimeOrders.length}
-              </span>
-            )}
-          </button>
+          {api.overview ? <span className="pb-2.5">跨店订单</span> : (
+            <>
+              <button
+                onClick={() => setActiveTab('leadtime')}
+                className={`pb-2.5 border-b-2 transition-colors relative ${
+                  activeTab === 'leadtime'
+                    ? 'border-primary text-primary font-semibold'
+                    : 'border-transparent text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                交货期订单
+                {leadtimeOrders.length > 0 && (
+                  <span className="ml-1.5 px-1.5 py-0.2 bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 rounded-full text-[10px] font-bold">
+                    {leadtimeOrders.length}
+                  </span>
+                )}
+              </button>
 
-          <button
-            onClick={() => setActiveTab('draft')}
-            className={`pb-2.5 border-b-2 transition-colors relative ${
-              activeTab === 'draft'
-                ? 'border-primary text-primary font-semibold'
-                : 'border-transparent text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            草稿发货单
-            {activeDraftShipment && (
-              <span className="ml-1.5 px-1.5 py-0.2 bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 rounded-full text-[10px] font-bold">
-                {activeDraftShipment.items?.length || 0}
-              </span>
-            )}
-          </button>
+              <button
+                onClick={() => setActiveTab('draft')}
+                className={`pb-2.5 border-b-2 transition-colors relative ${
+                  activeTab === 'draft'
+                    ? 'border-primary text-primary font-semibold'
+                    : 'border-transparent text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                草稿发货单
+                {activeDraftShipment && (
+                  <span className="ml-1.5 px-1.5 py-0.2 bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 rounded-full text-[10px] font-bold">
+                    {activeDraftShipment.items?.length || 0}
+                  </span>
+                )}
+              </button>
 
-          <button
-            onClick={() => setActiveTab('confirmed')}
-            className={`pb-2.5 border-b-2 transition-colors ${
-              activeTab === 'confirmed'
-                ? 'border-primary text-primary font-semibold'
-                : 'border-transparent text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            已确认发货单
-            <span className="ml-1.5 px-1.5 py-0.2 bg-muted text-muted-foreground rounded-full text-[10px]">
-              {shipments.filter((s) => s.status === 'confirmed').length}
-            </span>
-          </button>
+              <button
+                onClick={() => setActiveTab('confirmed')}
+                className={`pb-2.5 border-b-2 transition-colors ${
+                  activeTab === 'confirmed'
+                    ? 'border-primary text-primary font-semibold'
+                    : 'border-transparent text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                已确认发货单
+                <span className="ml-1.5 px-1.5 py-0.2 bg-muted text-muted-foreground rounded-full text-[10px]">
+                  {shipments.filter((s) => s.status === 'confirmed').length}
+                </span>
+              </button>
 
-          <button
-            onClick={() => setActiveTab('shipped')}
-            className={`pb-2.5 border-b-2 transition-colors ${
-              activeTab === 'shipped'
-                ? 'border-primary text-primary font-semibold'
-                : 'border-transparent text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            已发货单
-            <span className="ml-1.5 px-1.5 py-0.2 bg-muted text-muted-foreground rounded-full text-[10px]">
-              {shipments.filter((s) => s.status === 'shipped').length}
-            </span>
-          </button>
+              <button
+                onClick={() => setActiveTab('shipped')}
+                className={`pb-2.5 border-b-2 transition-colors ${
+                  activeTab === 'shipped'
+                    ? 'border-primary text-primary font-semibold'
+                    : 'border-transparent text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                已发货单
+                <span className="ml-1.5 px-1.5 py-0.2 bg-muted text-muted-foreground rounded-full text-[10px]">
+                  {shipments.filter((s) => s.status === 'shipped').length}
+                </span>
+              </button>
 
-          <button
-            onClick={() => setActiveTab('bookings')}
-            className={`pb-2.5 border-b-2 transition-colors ${
-              activeTab === 'bookings'
-                ? 'border-primary text-primary font-semibold'
-                : 'border-transparent text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            预约管理
-            <span className="ml-1.5 px-1.5 py-0.2 bg-muted text-muted-foreground rounded-full text-[10px]">
-              {bookings.length}
-            </span>
-          </button>
+              <button
+                onClick={() => setActiveTab('bookings')}
+                className={`pb-2.5 border-b-2 transition-colors ${
+                  activeTab === 'bookings'
+                    ? 'border-primary text-primary font-semibold'
+                    : 'border-transparent text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                预约管理
+                <span className="ml-1.5 px-1.5 py-0.2 bg-muted text-muted-foreground rounded-full text-[10px]">
+                  {bookings.length}
+                </span>
+              </button>
 
-          <div className="h-4 w-px bg-border my-auto mx-1" />
+              <div className="h-4 w-px bg-border my-auto mx-1" />
 
-          {/* 财务与发票查看备用 Tab */}
-          <button
-            onClick={() => setActiveTab('history')}
-            className={`pb-2.5 text-xs transition-colors ${
-              activeTab === 'history' ? 'text-primary font-semibold' : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            财务销售流水
-          </button>
+              {/* 财务与发票查看备用 Tab */}
+              <button
+                onClick={() => setActiveTab('history')}
+                className={`pb-2.5 text-xs transition-colors ${
+                  activeTab === 'history' ? 'text-primary font-semibold' : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                财务销售流水
+              </button>
+            </>
+          )}
           <button
             onClick={() => setActiveTab('orders')}
             className={`pb-2.5 text-xs transition-colors ${
@@ -520,6 +535,8 @@ export const SalesTab: React.FC = () => {
             variant="outline"
             size="sm"
             onClick={() => {
+              if (activeTab === 'orders') return loadOrders()
+              if (activeTab === 'history') return loadSales()
               loadLeadtimeOrders()
               loadShipments()
               loadBookings()
@@ -702,7 +719,7 @@ export const SalesTab: React.FC = () => {
 
                         {/* 订单日期与倒计时徽章 (对标截图) */}
                         <td className="p-2.5 font-mono text-xs">
-                          <div className="font-medium text-foreground">{item.order_date || '16 Sep 2026 22:30:48'}</div>
+                          <div className="font-medium text-foreground">{item.order_date || '—'}</div>
                           {/* 精确实时倒计时徽章 (每秒跳动) */}
                           <div className="mt-1">
                             {(() => {
@@ -725,7 +742,7 @@ export const SalesTab: React.FC = () => {
                               }
                               return (
                                 <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-300/70 dark:border-amber-700/60 shadow-2xs">
-                                  {lItem.countdown_str || '剩余 1天21小时36分50秒'}
+                                  {lItem.countdown_str || '—'}
                                 </span>
                               )
                             })()}
@@ -734,7 +751,7 @@ export const SalesTab: React.FC = () => {
 
                         {/* 到期日期 */}
                         <td className="p-2.5 font-medium text-foreground">
-                          {item.due_date || '07 Oct 2026'}
+                          {item.due_date || '—'}
                         </td>
 
                         {/* 主图 */}
@@ -794,8 +811,8 @@ export const SalesTab: React.FC = () => {
                                 setWeighModal({
                                   open: true,
                                   item,
-                                  actualWeight: item.actual_weight || 0.28,
-                                  volumetricWeight: item.volumetric_weight || 0.35,
+                                  actualWeight: item.actual_weight || 0,
+                                  volumetricWeight: item.volumetric_weight || 0,
                                 })
                               }
                               className="px-1.5 py-0.5 rounded border border-sky-400 dark:border-sky-600 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950 text-[11px]"
@@ -822,7 +839,7 @@ export const SalesTab: React.FC = () => {
                         <td className="p-2.5">
                           <div className="font-bold font-mono text-foreground">{item.sku}</div>
                           <div className="text-[11px] text-muted-foreground mt-0.5">
-                            {(item as LeadtimeOrderItem).store_name || 'Longyu Trading(29902872)'}
+                            {(item as LeadtimeOrderItem).store_name || storeName}
                           </div>
                         </td>
 
@@ -840,10 +857,11 @@ export const SalesTab: React.FC = () => {
                         <td className="p-2.5 text-center">
                           <input
                             type="number"
-                            defaultValue={item.leadtime_stock || 554}
+                            readOnly={activeTab !== 'draft'}
+                            defaultValue={item.leadtime_stock ?? 0}
                             onBlur={(e) => {
-                              if ('id' in item && item.id) {
-                                handleUpdateItemQty(item.id, item.ship_qty || 1, parseInt(e.target.value) || 0)
+                              if (activeTab === 'draft' && item.id) {
+                                handleUpdateItemQty(item, item.ship_qty || 1, parseInt(e.target.value) || 0)
                               }
                             }}
                             className="w-16 h-7 px-1 text-center border border-input rounded bg-background text-foreground font-mono text-xs"
@@ -859,10 +877,11 @@ export const SalesTab: React.FC = () => {
                         <td className="p-2.5 text-center">
                           <input
                             type="number"
-                            defaultValue={item.ship_qty || 1}
+                            readOnly={activeTab !== 'draft'}
+                            defaultValue={item.ship_qty ?? 1}
                             onBlur={(e) => {
-                              if ('id' in item && item.id) {
-                                handleUpdateItemQty(item.id, parseInt(e.target.value) || 1, item.leadtime_stock || 0)
+                              if (activeTab === 'draft' && item.id) {
+                                handleUpdateItemQty(item, parseInt(e.target.value) || 1, item.leadtime_stock || 0)
                               }
                             }}
                             className="w-14 h-7 px-1 text-center border border-input rounded bg-background text-foreground font-mono font-bold text-xs"
@@ -1036,8 +1055,12 @@ export const SalesTab: React.FC = () => {
                         variant="ghost"
                         onClick={async () => {
                           if (confirm('确认删除或取消该预约吗？')) {
-                            await api.deleteBooking(b.id)
-                            loadBookings()
+                            try {
+                              await api.deleteBooking(b.id)
+                              loadBookings()
+                            } catch (err) {
+                              if (!api.signal.aborted) toast.error('取消预约失败', err instanceof Error ? err.message : undefined)
+                            }
                           }
                         }}
                         className="h-6 text-xs text-destructive hover:bg-destructive/10"
@@ -1144,8 +1167,8 @@ export const SalesTab: React.FC = () => {
                 </TableRow>
               ) : (
                 orders.map((ord) => (
-                  <TableRow key={ord.order_id} className="hover:bg-muted/30">
-                    <TableCell className="font-mono font-semibold text-xs">#{ord.order_id}</TableCell>
+                  <TableRow key={JSON.stringify([ord.store_id, ord.order_id])} className="hover:bg-muted/30">
+                    <TableCell className="font-mono font-semibold text-xs">{api.overview && <div>{ord.store_name || ord.store_id}</div>}#{ord.order_id}</TableCell>
                     <TableCell className="font-mono text-xs">{ord.date_authed || '-'}</TableCell>
                     <TableCell className="text-xs">
                       {ord.order_items?.map((it) => (
@@ -1158,7 +1181,7 @@ export const SalesTab: React.FC = () => {
                       <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => handleViewInvoice(ord.order_id)}
+                        onClick={() => handleViewInvoice(ord)}
                         className="h-7 text-xs gap-1.5"
                       >
                         <FileText className="h-3.5 w-3.5" />
@@ -1359,11 +1382,14 @@ export const SalesTab: React.FC = () => {
         </div>
       </Dialog>
 
-      {/* 发票查看弹窗 */}
-      <Dialog
-        open={invoiceModal.open}
-        onOpenChange={(open) => setInvoiceModal((prev) => ({ ...prev, open }))}
-        title={`订单 #${invoiceModal.orderId} 客户税务发票`}
+      {/* 关闭时立即卸载，避免切换同号订单时仍显示上家店的发票。 */}
+      {invoiceModal.open && <Dialog
+        open
+        onOpenChange={open => {
+          if (!open) ++invoiceRequest.current
+          setInvoiceModal(prev => ({ ...prev, open }))
+        }}
+        title={`${invoiceModal.storeName || storeName || ''} · 订单 #${invoiceModal.orderId} 客户税务发票`}
       >
         <div className="space-y-3 py-2 text-xs">
           {invoiceModal.loading ? (
@@ -1386,12 +1412,7 @@ export const SalesTab: React.FC = () => {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() =>
-                      window.open(
-                        `https://seller-api.takealot.com/v1/sales/orders/${invoiceModal.orderId}/customer_invoices/${inv.document_id}`,
-                        '_blank'
-                      )
-                    }
+                    onClick={() => downloadInvoice(inv)}
                     className="h-7 text-xs gap-1"
                   >
                     <Download className="h-3.5 w-3.5" />
@@ -1402,7 +1423,7 @@ export const SalesTab: React.FC = () => {
             ))
           )}
         </div>
-      </Dialog>
+      </Dialog>}
     </div>
   )
 }

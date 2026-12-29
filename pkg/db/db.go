@@ -246,8 +246,8 @@ func (d *DB) migrate() error {
 		return err
 	}
 
-	// 只增加展示字段，不重建店铺表或修改原来的名称、ID 和业务关联。
-	for _, column := range []string{"group_name", "seller_name"} {
+	// 不重建店铺表或修改原来的名称、ID 和业务关联。
+	for _, column := range []string{"group_name", "seller_name", "proxy_url"} {
 		if !columnExists(d.conn, "stores", column) {
 			if _, err := d.conn.Exec("ALTER TABLE stores ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''"); err != nil {
 				return err
@@ -268,12 +268,12 @@ func (d *DB) migrate() error {
 					updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 					PRIMARY KEY (store_id, target_key)
 				);
-				INSERT OR IGNORE INTO reprice_targets_new (store_id, target_key, selected, min_price, max_price, updated_at)
+				INSERT INTO reprice_targets_new (store_id, target_key, selected, min_price, max_price, updated_at)
 				SELECT 'default', target_key, selected, min_price, max_price, updated_at FROM reprice_targets;
 				DROP TABLE reprice_targets;
 				ALTER TABLE reprice_targets_new RENAME TO reprice_targets;
 			`
-			if _, err := d.conn.Exec(migrationSQL); err != nil {
+			if err := d.migrateTable(migrationSQL); err != nil {
 				return fmt.Errorf("迁移 reprice_targets 失败: %w", err)
 			}
 		}
@@ -295,6 +295,11 @@ func (d *DB) migrate() error {
 	// 3. 检查 cached_offers 是否需要迁移为 (store_id, target_key) 联合主键
 	if tableExists(d.conn, "cached_offers") {
 		if !columnExists(d.conn, "cached_offers", "store_id") {
+			if !columnExists(d.conn, "cached_offers", "sku") {
+				if _, err := d.conn.Exec("ALTER TABLE cached_offers ADD COLUMN sku TEXT"); err != nil {
+					return err
+				}
+			}
 			migrationSQL := `
 				CREATE TABLE cached_offers_new (
 					store_id TEXT NOT NULL DEFAULT 'default',
@@ -316,12 +321,12 @@ func (d *DB) migrate() error {
 					updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 					PRIMARY KEY (store_id, target_key)
 				);
-				INSERT OR IGNORE INTO cached_offers_new (store_id, target_key, tsin_id, plid, title, selling_price, rrp, stock, date_modified, best_price, competing_offers, priority_status, price_diff, image_url, image_large_url, sku, updated_at)
+				INSERT INTO cached_offers_new (store_id, target_key, tsin_id, plid, title, selling_price, rrp, stock, date_modified, best_price, competing_offers, priority_status, price_diff, image_url, image_large_url, sku, updated_at)
 				SELECT 'default', target_key, tsin_id, plid, title, selling_price, rrp, stock, date_modified, best_price, competing_offers, priority_status, price_diff, image_url, image_large_url, sku, updated_at FROM cached_offers;
 				DROP TABLE cached_offers;
 				ALTER TABLE cached_offers_new RENAME TO cached_offers;
 			`
-			if _, err := d.conn.Exec(migrationSQL); err != nil {
+			if err := d.migrateTable(migrationSQL); err != nil {
 				return fmt.Errorf("迁移 cached_offers 失败: %w", err)
 			}
 		}
@@ -387,30 +392,8 @@ func (d *DB) migrate() error {
 			message TEXT,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
-		`CREATE TABLE IF NOT EXISTS batch_jobs (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			store_id TEXT NOT NULL DEFAULT 'default',
-			batch_id TEXT UNIQUE NOT NULL,
-			action_type TEXT,
-			item_count INTEGER DEFAULT 0,
-			status TEXT,
-			result_summary TEXT,
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-		);`,
-		`CREATE TABLE IF NOT EXISTS shipments (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			store_id TEXT NOT NULL DEFAULT 'default',
-			shipment_number TEXT UNIQUE NOT NULL,
-			status TEXT NOT NULL DEFAULT 'draft',
-			destination_dc TEXT NOT NULL DEFAULT 'JHB',
-			total_items INTEGER DEFAULT 0,
-			total_units INTEGER DEFAULT 0,
-			total_value REAL DEFAULT 0,
-			notes TEXT DEFAULT '',
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-		);`,
+		batchJobsSchema,
+		shipmentsSchema,
 		`CREATE TABLE IF NOT EXISTS shipment_items (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			shipment_id INTEGER NOT NULL,
@@ -432,20 +415,7 @@ func (d *DB) migrate() error {
 			weigh_status TEXT DEFAULT 'pending',
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
-		`CREATE TABLE IF NOT EXISTS dc_bookings (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			store_id TEXT NOT NULL DEFAULT 'default',
-			booking_number TEXT UNIQUE NOT NULL,
-			shipment_id INTEGER DEFAULT 0,
-			destination_dc TEXT NOT NULL,
-			booking_date TEXT NOT NULL,
-			time_slot TEXT DEFAULT '',
-			carrier_name TEXT DEFAULT '',
-			vehicle_reg TEXT DEFAULT '',
-			status TEXT NOT NULL DEFAULT 'scheduled',
-			notes TEXT DEFAULT '',
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-		);`,
+		dcBookingsSchema,
 	}
 
 	for _, q := range baseTables {
@@ -467,10 +437,13 @@ func (d *DB) migrate() error {
 		`ALTER TABLE dc_bookings ADD COLUMN store_id TEXT DEFAULT 'default';`,
 		`ALTER TABLE cached_offers ADD COLUMN sku TEXT;`,
 		`ALTER TABLE stores ADD COLUMN min_price_ratio REAL DEFAULT 2.0;`,
-		`UPDATE shipment_items SET image_url = '' WHERE image_url LIKE '%covers_tsins%';`,
 	}
 	for _, m := range columnMigrations {
 		_, _ = d.conn.Exec(m)
+	}
+
+	if err := d.migrateStoreNumbers(); err != nil {
+		return err
 	}
 
 	// 6. 索引优化
@@ -633,6 +606,7 @@ func (d *DB) DeleteStore(id string) error {
 	_, _ = tx.Exec(`DELETE FROM reprice_history WHERE store_id = ?`, id)
 	_, _ = tx.Exec(`DELETE FROM follow_history WHERE store_id = ?`, id)
 	_, _ = tx.Exec(`DELETE FROM batch_jobs WHERE store_id = ?`, id)
+	_, _ = tx.Exec(`DELETE FROM shipment_items WHERE shipment_id IN (SELECT id FROM shipments WHERE store_id = ?)`, id)
 	_, _ = tx.Exec(`DELETE FROM shipments WHERE store_id = ?`, id)
 	_, _ = tx.Exec(`DELETE FROM dc_bookings WHERE store_id = ?`, id)
 	_, err = tx.Exec(`DELETE FROM stores WHERE id = ?`, id)
@@ -647,15 +621,9 @@ func (d *DB) EnsureDefaultStore(defaultAuth string, defaultDecrease, defaultIncr
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	// 旧版授权只属于 default，不能在重启时填给任意一家待配置的新店。
+	// 旧版配置只用于首次建店。重启不得覆盖 SQLite 中主动清空的授权。
 	s, err := scanStore(d.conn.QueryRow("SELECT " + storeFields + " FROM stores ORDER BY (id = 'default') DESC, created_at ASC LIMIT 1"))
 	if err == nil {
-		if s.ID == "default" && s.Authorization == "" && defaultAuth != "" {
-			if _, err := d.conn.Exec(`UPDATE stores SET authorization = ? WHERE id = 'default'`, defaultAuth); err != nil {
-				return nil, err
-			}
-			s.Authorization = defaultAuth
-		}
 		return s, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -717,13 +685,18 @@ func (d *DB) EnsureDefaultStore(defaultAuth string, defaultDecrease, defaultIncr
 // ----------------------------------------------------
 
 func (d *DB) SaveStoreTargets(storeID string, targets map[string]config.Target) error {
+	return d.saveTargetGroups(map[string]map[string]config.Target{storeID: targets}, false)
+}
+
+// SaveBatchTargets validates every owner inside the transaction. A stale
+// overview containing a removed store must not partially update the others.
+func (d *DB) SaveBatchTargets(groups map[string]map[string]config.Target) error {
+	return d.saveTargetGroups(groups, true)
+}
+
+func (d *DB) saveTargetGroups(groups map[string]map[string]config.Target, requireStores bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	if storeID == "" {
-		storeID = "default"
-	}
-
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return err
@@ -744,13 +717,30 @@ func (d *DB) SaveStoreTargets(storeID string, targets map[string]config.Target) 
 	}
 	defer stmt.Close()
 
-	for key, t := range targets {
-		sel := 0
-		if t.Selected {
-			sel = 1
+	for storeID, targets := range groups {
+		if storeID == "" || storeID == "all" {
+			return ErrStoreID
 		}
-		if _, err := stmt.Exec(storeID, key, sel, t.MinPrice, t.MaxPrice); err != nil {
-			return err
+		if requireStores {
+			var exists bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM stores WHERE id = ?)", storeID).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				return ErrStoreID
+			}
+		}
+		for key, t := range targets {
+			if key == "" || (t.StoreID != "" && t.StoreID != storeID) {
+				return ErrStoreID
+			}
+			sel := 0
+			if t.Selected {
+				sel = 1
+			}
+			if _, err := stmt.Exec(storeID, key, sel, t.MinPrice, t.MaxPrice); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -766,8 +756,8 @@ func (d *DB) UpdateTargetMinPrice(storeID, targetKey string, minPrice int) error
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if storeID == "" {
-		storeID = "default"
+	if storeID == "" || storeID == "all" {
+		return ErrStoreID
 	}
 
 	tsinPrefix := targetKey
@@ -829,10 +819,10 @@ func (d *DB) LoadStoreTargets(storeID string) (map[string]config.Target, error) 
 			MaxPrice: maxP,
 			StoreID:  stID,
 		}
-		res[key] = target
-		if storeID == "all" && stID != "" {
-			res[stID+":"+key] = target
+		if storeID == "all" {
+			key = stID + ":" + key
 		}
+		res[key] = target
 	}
 	return res, nil
 }
@@ -909,8 +899,8 @@ func (d *DB) RecordStoreReprice(storeID, targetKey, tsinID, sku, title, imageURL
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if storeID == "" {
-		storeID = "default"
+	if storeID == "" || storeID == "all" {
+		return ErrStoreID
 	}
 
 	_, err := d.conn.Exec(`
@@ -1034,8 +1024,8 @@ func (d *DB) RecordStoreFollow(storeID, sourceURL, tsinID, plid, title string, s
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if storeID == "" {
-		storeID = "default"
+	if storeID == "" || storeID == "all" {
+		return ErrStoreID
 	}
 
 	_, err := d.conn.Exec(`
@@ -1107,15 +1097,14 @@ func (d *DB) RecordStoreBatchJob(storeID, batchID, actionType string, itemCount 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if storeID == "" {
-		storeID = "default"
+	if storeID == "" || storeID == "all" {
+		return ErrStoreID
 	}
 
 	_, err := d.conn.Exec(`
 		INSERT INTO batch_jobs (store_id, batch_id, action_type, item_count, status, result_summary, created_at, updated_at)
-		VALUES (?, ?, ?, ?, '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-		ON CONFLICT(batch_id) DO UPDATE SET
-			store_id = excluded.store_id,
+		VALUES (?, ?, ?, ?, ?, '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		ON CONFLICT(store_id, batch_id) DO UPDATE SET
 			status = excluded.status,
 			updated_at = CURRENT_TIMESTAMP
 	`, storeID, batchID, actionType, itemCount, status)
@@ -1126,15 +1115,15 @@ func (d *DB) RecordBatchJob(batchID, actionType string, itemCount int, status st
 	return d.RecordStoreBatchJob("default", batchID, actionType, itemCount, status)
 }
 
-func (d *DB) UpdateBatchJob(batchID, status, resultSummary string) error {
+func (d *DB) UpdateStoreBatchJob(storeID, batchID, status, resultSummary string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	_, err := d.conn.Exec(`
 		UPDATE batch_jobs
 		SET status = ?, result_summary = ?, updated_at = CURRENT_TIMESTAMP
-		WHERE batch_id = ?
-	`, status, resultSummary, batchID)
+		WHERE store_id = ? AND batch_id = ?
+	`, status, resultSummary, storeID, batchID)
 	return err
 }
 
@@ -1196,8 +1185,8 @@ func (d *DB) SaveStoreCachedOffers(storeID string, offers []CachedOffer) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if storeID == "" {
-		storeID = "default"
+	if storeID == "" || storeID == "all" {
+		return ErrStoreID
 	}
 
 	tx, err := d.conn.Begin()
@@ -1251,8 +1240,8 @@ func (d *DB) UpdateStoreSingleMPV(storeID, tsinID string, bestPrice, competing i
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if storeID == "" {
-		storeID = "default"
+	if storeID == "" || storeID == "all" {
+		return ErrStoreID
 	}
 
 	_, err := d.conn.Exec(`
@@ -1272,8 +1261,8 @@ func (d *DB) UpdateCachedOfferPrice(storeID, tsinOrKey string, sellingPrice, rrp
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if storeID == "" {
-		storeID = "default"
+	if storeID == "" || storeID == "all" {
+		return ErrStoreID
 	}
 	prefix := tsinOrKey + "/%"
 	_, err := d.conn.Exec(`
@@ -1309,7 +1298,7 @@ func (d *DB) LoadStoreCachedOffers(storeID string) ([]CachedOffer, error) {
 	var args []any
 	if storeID != "" && storeID != "all" {
 		query = `
-			SELECT store_id, target_key, tsin_id, COALESCE(sku, ''), plid, COALESCE(title, ''), selling_price, rrp, stock,
+			SELECT store_id, target_key, COALESCE(tsin_id, ''), COALESCE(sku, ''), COALESCE(plid, ''), COALESCE(title, ''), selling_price, rrp, stock,
 			       COALESCE(date_modified, ''), best_price, competing_offers, COALESCE(priority_status, 'solo'),
 			       price_diff, COALESCE(image_url, ''), COALESCE(image_large_url, ''),
 			       datetime(updated_at, 'localtime')
@@ -1320,7 +1309,7 @@ func (d *DB) LoadStoreCachedOffers(storeID string) ([]CachedOffer, error) {
 		args = append(args, storeID)
 	} else {
 		query = `
-			SELECT store_id, target_key, tsin_id, COALESCE(sku, ''), plid, COALESCE(title, ''), selling_price, rrp, stock,
+			SELECT store_id, target_key, COALESCE(tsin_id, ''), COALESCE(sku, ''), COALESCE(plid, ''), COALESCE(title, ''), selling_price, rrp, stock,
 			       COALESCE(date_modified, ''), best_price, competing_offers, COALESCE(priority_status, 'solo'),
 			       price_diff, COALESCE(image_url, ''), COALESCE(image_large_url, ''),
 			       datetime(updated_at, 'localtime')
@@ -1379,8 +1368,8 @@ func (d *DB) CreateStoreShipment(storeID, shipmentNumber, status, destinationDC,
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if storeID == "" {
-		storeID = "default"
+	if storeID == "" || storeID == "all" {
+		return nil, ErrStoreID
 	}
 	if status == "" {
 		status = "draft"
@@ -1508,7 +1497,7 @@ func (d *DB) GetStoreShipments(storeID, status string) ([]ShipmentRecord, error)
 	}
 	defer rows.Close()
 
-	var list []ShipmentRecord
+	list := []ShipmentRecord{}
 	for rows.Next() {
 		var s ShipmentRecord
 		if err := rows.Scan(
@@ -1564,49 +1553,70 @@ func (d *DB) getShipmentItemsInternal(shipmentID int64) ([]ShipmentItemRecord, e
 	return items, nil
 }
 
-func (d *DB) UpdateShipmentStatus(shipmentID int64, newStatus string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	_, err := d.conn.Exec(`
-		UPDATE shipments
-		SET status = ?, updated_at = datetime('now', 'localtime')
-		WHERE id = ?
-	`, newStatus, shipmentID)
+func ownedRow(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
 	return err
 }
 
-func (d *DB) DeleteShipment(shipmentID int64) error {
+func (d *DB) UpdateShipmentStatus(storeID string, shipmentID int64, newStatus string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	_, _ = d.conn.Exec(`DELETE FROM shipment_items WHERE shipment_id = ?`, shipmentID)
-	_, err := d.conn.Exec(`DELETE FROM shipments WHERE id = ?`, shipmentID)
-	return err
+	return ownedRow(d.conn.Exec(`
+		UPDATE shipments SET status = ?, updated_at = datetime('now', 'localtime')
+		WHERE store_id = ? AND id = ?`, newStatus, storeID, shipmentID))
 }
 
-func (d *DB) UpdateShipmentItem(itemID int64, shipQty, leadtimeStock int, actualWeight, volWeight float64, weighStatus string) error {
+func (d *DB) DeleteShipment(storeID string, shipmentID int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := ownedRow(tx.Exec("DELETE FROM shipments WHERE store_id = ? AND id = ?", storeID, shipmentID)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM shipment_items WHERE shipment_id = ?", shipmentID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
-	_, err := d.conn.Exec(`
+func (d *DB) UpdateShipmentItem(storeID string, itemID int64, shipQty, leadtimeStock int, actualWeight, volWeight float64, weighStatus string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return ownedRow(d.conn.Exec(`
 		UPDATE shipment_items
-		SET ship_qty = ?, leadtime_stock = ?, actual_weight = ?, volumetric_weight = ?,
-		    weigh_status = ?
-		WHERE id = ?
-	`, shipQty, leadtimeStock, actualWeight, volWeight, weighStatus, itemID)
-	return err
+		SET ship_qty = ?, leadtime_stock = ?, actual_weight = ?, volumetric_weight = ?, weigh_status = ?
+		WHERE id = ? AND shipment_id IN (SELECT id FROM shipments WHERE store_id = ?)
+	`, shipQty, leadtimeStock, actualWeight, volWeight, weighStatus, itemID, storeID))
 }
 
 func (d *DB) CreateStoreBooking(storeID string, shipmentID int64, dc, bookingDate, timeSlot, carrier, vehicleReg, notes string) (*BookingRecord, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if storeID == "" {
-		storeID = "default"
+	if storeID == "" || storeID == "all" {
+		return nil, ErrStoreID
 	}
 
-	bookingNo := fmt.Sprintf("BK-%s-%d", dc, time.Now().Unix()%1000000)
+	if shipmentID != 0 {
+		var exists bool
+		if err := d.conn.QueryRow("SELECT EXISTS(SELECT 1 FROM shipments WHERE store_id = ? AND id = ?)", storeID, shipmentID).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, sql.ErrNoRows
+		}
+	}
+	bookingNo := fmt.Sprintf("BK-%s-%d", dc, time.Now().UnixNano())
 	res, err := d.conn.Exec(`
 		INSERT INTO dc_bookings (store_id, booking_number, shipment_id, destination_dc, booking_date, time_slot, carrier_name, vehicle_reg, status, notes, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, datetime('now', 'localtime'))
@@ -1649,7 +1659,7 @@ func (d *DB) GetStoreBookings(storeID string) ([]BookingRecord, error) {
 			       COALESCE(b.carrier_name, ''), COALESCE(b.vehicle_reg, ''), b.status,
 			       COALESCE(b.notes, ''), datetime(b.created_at, 'localtime')
 			FROM dc_bookings b
-			LEFT JOIN shipments s ON b.shipment_id = s.id
+			LEFT JOIN shipments s ON b.shipment_id = s.id AND b.store_id = s.store_id
 			WHERE b.store_id = ?
 			ORDER BY b.booking_date ASC, b.id DESC
 		`
@@ -1661,7 +1671,7 @@ func (d *DB) GetStoreBookings(storeID string) ([]BookingRecord, error) {
 			       COALESCE(b.carrier_name, ''), COALESCE(b.vehicle_reg, ''), b.status,
 			       COALESCE(b.notes, ''), datetime(b.created_at, 'localtime')
 			FROM dc_bookings b
-			LEFT JOIN shipments s ON b.shipment_id = s.id
+			LEFT JOIN shipments s ON b.shipment_id = s.id AND b.store_id = s.store_id
 			ORDER BY b.booking_date ASC, b.id DESC
 		`
 	}
@@ -1672,7 +1682,7 @@ func (d *DB) GetStoreBookings(storeID string) ([]BookingRecord, error) {
 	}
 	defer rows.Close()
 
-	var list []BookingRecord
+	list := []BookingRecord{}
 	for rows.Next() {
 		var b BookingRecord
 		if err := rows.Scan(
@@ -1691,20 +1701,18 @@ func (d *DB) GetBookings() ([]BookingRecord, error) {
 	return d.GetStoreBookings("")
 }
 
-func (d *DB) UpdateBookingStatus(id int64, status string) error {
+func (d *DB) UpdateBookingStatus(storeID string, id int64, status string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	_, err := d.conn.Exec(`UPDATE dc_bookings SET status = ? WHERE id = ?`, status, id)
-	return err
+	return ownedRow(d.conn.Exec(`UPDATE dc_bookings SET status = ? WHERE store_id = ? AND id = ?`, status, storeID, id))
 }
 
-func (d *DB) DeleteBooking(id int64) error {
+func (d *DB) DeleteBooking(storeID string, id int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	_, err := d.conn.Exec(`DELETE FROM dc_bookings WHERE id = ?`, id)
-	return err
+	return ownedRow(d.conn.Exec(`DELETE FROM dc_bookings WHERE store_id = ? AND id = ?`, storeID, id))
 }
 
 func (d *DB) GetSystemConfig(key string) (string, error) {

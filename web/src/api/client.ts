@@ -19,20 +19,14 @@ import type {
   UpdateProgress,
 } from '../types'
 
-let currentStoreId = ''
-
-export function getActiveStoreId(): string {
-  return currentStoreId
-}
-
-export function setActiveStoreId(id: string) {
-  currentStoreId = id
-}
-
-async function request<T>(url: string, options?: RequestInit, storeId = currentStoreId): Promise<T> {
+async function fetchResponse(url: string, options?: RequestInit, storeId?: string) {
+  const signal = options?.signal
+  signal?.throwIfAborted()
   const customHeaders: Record<string, string> = {}
   if (storeId) {
-    customHeaders['X-Store-Id'] = storeId
+    // Legacy IDs may contain characters outside the HTTP header byte range.
+    if (/^[ -~]+$/.test(storeId)) customHeaders['X-Store-Id'] = storeId
+    else url += (url.includes('?') ? '&' : '?') + 'store_id=' + encodeURIComponent(storeId)
   }
 
   const res = await fetch(url, {
@@ -40,9 +34,9 @@ async function request<T>(url: string, options?: RequestInit, storeId = currentS
     headers: {
       'Content-Type': 'application/json',
       ...customHeaders,
-      ...(options?.headers || {}),
     },
   })
+  signal?.throwIfAborted()
   if (!res.ok) {
     let errorMsg = `HTTP ${res.status}`
     try {
@@ -52,274 +46,333 @@ async function request<T>(url: string, options?: RequestInit, storeId = currentS
     } catch {
       // ignore
     }
+    signal?.throwIfAborted()
     throw new Error(errorMsg)
   }
-  return res.json()
+  return res
+}
+
+async function send<T>(url: string, options?: RequestInit, storeId?: string): Promise<T> {
+  const response = await fetchResponse(url, options, storeId)
+  const data = await response.json()
+  options?.signal?.throwIfAborted()
+  return data
+}
+
+function storeActions(request: typeof send) {
+  return {
+    updateStore: (store: Partial<Store> & { id: string }) =>
+      request<{ success: boolean; store: StoreSummary }>('/api/stores', {
+        method: 'PUT',
+        body: JSON.stringify(store),
+      }, store.id),
+    deleteStore: (id: string) =>
+      request<{ success: boolean; message?: string }>(`/api/stores?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }, id),
+    testStore: (authorization: string, proxyUrl?: string) =>
+      request<{ success: boolean; message: string; display_name?: string; total_offers?: number }>('/api/stores/test', {
+        method: 'POST',
+        body: JSON.stringify({ authorization, proxy_url: proxyUrl }),
+      }),
+    syncStoreName: (id: string) => request<{ success: boolean; name: string }>('/api/stores/sync', { method: 'POST' }, id),
+  }
 }
 
 export const api = {
   // Store Management
   getStores: (signal?: AbortSignal) =>
-    request<{ success: boolean; stores: StoreSummary[] }>('/api/stores', { signal }, ''),
+    send<{ success: boolean; stores: StoreSummary[] }>('/api/stores', { signal }),
   getStoreDetail: (id: string, signal?: AbortSignal) =>
-    request<{ success: boolean; store: Store }>('/api/stores/detail', { signal }, id),
+    send<{ success: boolean; store: Store }>('/api/stores/detail', { signal }, id),
   createStore: (store: Partial<Store>) =>
-    request<{ success: boolean; store: StoreSummary }>('/api/stores', {
+    send<{ success: boolean; store: StoreSummary }>('/api/stores', {
       method: 'POST',
       body: JSON.stringify(store),
-    }, ''),
-  updateStore: (store: Partial<Store> & { id: string }) =>
-    request<{ success: boolean; store: StoreSummary }>('/api/stores', {
-      method: 'PUT',
-      body: JSON.stringify(store),
-    }, store.id),
-  deleteStore: (id: string) =>
-    request<{ success: boolean; message?: string }>(`/api/stores?id=${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }, id),
-  testStore: (authorization: string, proxyUrl?: string) =>
-    request<{ success: boolean; message: string; display_name?: string; total_offers?: number }>('/api/stores/test', {
-      method: 'POST',
-      body: JSON.stringify({ authorization, proxy_url: proxyUrl }),
-    }, ''),
-  syncStoreName: (id: string) => request<{ success: boolean; name: string }>('/api/stores/sync', { method: 'POST' }, id),
-  startAllReprice: () => request<{ success: boolean; results: string[] }>('/api/reprice/start_all', { method: 'POST' }),
-  stopAllReprice: () => request<{ success: boolean; results: string[] }>('/api/reprice/stop_all', { method: 'POST' }),
-
-  // System & Config
-  getVersion: () => request<{ version: string }>('/api/version'),
-  getConfig: () => request<SystemConfig>('/api/config'),
-  updateConfig: (config: SystemConfig) =>
-    request<{ success: boolean; message: string }>('/api/config', {
-      method: 'POST',
-      body: JSON.stringify(config),
     }),
-  testAuth: () =>
-    request<{ success: boolean; message: string; total_offers: number }>('/api/test_auth', {
-      method: 'POST',
-    }),
-
-  // Repricing Engine & Offers
-  getOffers: (sync = false) =>
-    request<{ success: boolean; total: number; offers: OfferViewModel[]; source?: string; auto_updated_min_count?: number }>(
-      sync ? '/api/offers?sync=true' : '/api/offers'
-    ),
-  saveTargets: (targets: Record<string, TargetConfig>) =>
-    request<{ success: boolean; message: string }>('/api/targets', {
-      method: 'POST',
-      body: JSON.stringify(targets),
-    }),
-  startReprice: () => request<{ success: boolean; message: string }>('/api/reprice/start', { method: 'POST' }),
-  pauseReprice: () => request<{ success: boolean; message: string }>('/api/reprice/pause', { method: 'POST' }),
-  stopReprice: () => request<{ success: boolean; message: string }>('/api/reprice/stop', { method: 'POST' }),
-  getRepriceStatus: () => request<EngineStatus>('/api/reprice/status'),
-
-  // Follow Selling
-  uploadFollowExcel: async (file: File) => {
-    // Read the file before sending it: desktop WebViews can mishandle
-    // file-backed multipart bodies passed through the Wails asset server.
-    const fileData = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => {
-        const result = reader.result
-        if (typeof result !== 'string' || !result.includes(',')) {
-          reject(new Error('文件读取失败，请重新选择 Excel 文件'))
-          return
-        }
-        resolve(result.slice(result.indexOf(',') + 1))
-      }
-      reader.onerror = () => reject(reader.error || new Error('文件读取失败'))
-      reader.onabort = () => reject(new Error('文件读取已取消'))
-      reader.readAsDataURL(file)
-    })
-    return request<{ success: boolean; total: number; items: FollowItem[] }>('/api/follow/upload', {
-      method: 'POST',
-      body: JSON.stringify({ file_data: fileData, file_size: file.size }),
-    })
-  },
-  startFollowBatch: (items: FollowItem[]) =>
-    request<{ success: boolean; message: string }>('/api/follow/start', {
-      method: 'POST',
-      body: JSON.stringify({ items }),
-    }),
-
-  // Logs
-  getLogsHistory: () => request<LogEntry[]>('/api/logs/history'),
-
-  // Official Seller API
-  getOfficialOffers: (page = 1, pageSize = 50, filter = '') =>
-    request<OfficialOffersResponse>(
-      `/api/official/offers?page=${page}&page_size=${pageSize}${filter ? `&filter=${encodeURIComponent(filter)}` : ''}`
-    ),
-  getOfficialOffersCount: () => request<{ count: number }>('/api/official/offers/count'),
-  updateOfficialOffer: (
-    offerId: string | number | undefined,
-    payload: {
-      tsin_id?: string
-      selling_price?: number
-      rrp?: number
-      leadtime_days?: number
-      status?: string
-      store_id?: string
-      min_price?: number
-      target_key?: string
-    },
-    storeId?: string
-  ) => {
-    const customHeaders: Record<string, string> = {}
-    const targetStoreId = storeId || payload.store_id
-    if (targetStoreId) {
-      customHeaders['X-Store-Id'] = targetStoreId
-    }
-    return request<{ success: boolean; message: string }>('/api/official/offers/update', {
-      method: 'POST',
-      headers: customHeaders,
-      body: JSON.stringify({ ...payload, offer_id: offerId === undefined ? undefined : String(offerId), store_id: targetStoreId }),
-    })
-  },
-  getOfficialSales: (page = 1, pageSize = 50, startDate = '', endDate = '') =>
-    request<SalesResponse>(
-      `/api/official/sales?page=${page}&page_size=${pageSize}${startDate ? `&start_date=${startDate}` : ''}${endDate ? `&end_date=${endDate}` : ''}`
-    ),
-  getOfficialSalesSummary: () => request<SalesSummaryItem[]>('/api/official/sales/summary'),
-  getOfficialSalesOrders: (startDate = '', endDate = '', page = 1, pageSize = 50) =>
-    request<SalesOrdersResponse>(
-      `/api/official/sales/orders?page=${page}&page_size=${pageSize}${startDate ? `&start_date=${startDate}` : ''}${endDate ? `&end_date=${endDate}` : ''}`
-    ),
-  getOfficialCustomerInvoices: (orderId: number) =>
-    request<{ documents: InvoiceDocument[] }>(`/api/official/sales/orders/invoices?order_id=${orderId}`),
-  getOfficialStockCounts: () => request<StockCounts>('/api/official/stock/counts'),
-  getOfficialStockHealth: () => request<StockHealthStats>('/api/official/stock/health'),
-
-  // Official Single Offer & Batch Operations
-  getOfficialSingleOffer: (identifier: string) =>
-    request<any>(`/api/official/offers/single?identifier=${encodeURIComponent(identifier)}`),
-  createOfficialOffer: (payload: {
-    barcode: string
-    sku?: string
-    selling_price: number
-    rrp?: number
-    leadtime_days?: number
-    leadtime_stock?: any[]
-  }) =>
-    request<{ success: boolean; result?: any }>('/api/official/offers/create', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  setOfficialOfferStatus: (identifier: string, action: 'Disable' | 'Re-enable') =>
-    request<{ success: boolean; identifier: string; action: string }>('/api/official/offers/status', {
-      method: 'POST',
-      body: JSON.stringify({ identifier, action }),
-    }),
-  createOfficialBatch: (offers: any[], actionType = 'batch_update') =>
-    request<{ batch_id: number | string; status: { id: number; description: string } }>(
-      '/api/official/offers/batch',
-      {
-        method: 'POST',
-        body: JSON.stringify({ offers, action_type: actionType }),
-      }
-    ),
-  getOfficialBatchStatus: (batchId: string | number) =>
-    request<import('../types').BatchStatusResponse>(
-      `/api/official/offers/batch/status?batch_id=${encodeURIComponent(batchId)}`
-    ),
-  getOfficialBatchList: (limit = 50) =>
-    request<import('../types').BatchJobRecord[]>(`/api/official/offers/batch/list?limit=${limit}`),
-
-  // SQLite Database Histories
-  getRepriceHistory: (limit = 50) =>
-    request<import('../types').RepriceHistoryRecord[]>(`/api/reprice/history?limit=${limit}`),
-  getFollowHistory: (limit = 50) =>
-    request<import('../types').FollowHistoryRecord[]>(`/api/follow/history?limit=${limit}`),
-
-  // Inbound & Order Fulfillment
-  getLeadtimeOrders: () =>
-    request<{ total: number; items: import('../types').LeadtimeOrderItem[] }>('/api/fulfillment/leadtime-orders'),
-  getShipments: (status?: string) =>
-    request<import('../types').ShipmentRecord[]>(`/api/fulfillment/shipments${status ? `?status=${status}` : ''}`),
-  createShipment: (payload: {
-    shipment_number?: string
-    destination_dc?: string
-    notes?: string
-    status?: string
-    items: import('../types').ShipmentItemRecord[]
-  }) =>
-    request<import('../types').ShipmentRecord>('/api/fulfillment/shipments/create', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  updateShipmentStatus: (id: number, status: string) =>
-    request<{ success: boolean }>('/api/fulfillment/shipments/status', {
-      method: 'POST',
-      body: JSON.stringify({ id, status }),
-    }),
-  deleteShipment: (id: number) =>
-    request<{ success: boolean }>(`/api/fulfillment/shipments/delete?id=${id}`, {
-      method: 'POST',
-    }),
-  updateShipmentItem: (payload: {
-    item_id: number
-    ship_qty: number
-    leadtime_stock: number
-    actual_weight: number
-    volumetric_weight: number
-    weigh_status: string
-  }) =>
-    request<{ success: boolean }>('/api/fulfillment/shipments/item/update', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  quickUpdateOffer: (payload: {
-    offer_id?: string
-    tsin?: string
-    selling_price?: number
-    rrp?: number
-    weight_kg?: number
-    leadtime_stock?: number
-  }) =>
-    request<{ success: boolean; message: string }>('/api/fulfillment/offer/quick-update', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  getBookings: () => request<import('../types').BookingRecord[]>('/api/fulfillment/bookings'),
-  createBooking: (payload: {
-    shipment_id?: number
-    dc: string
-    booking_date: string
-    time_slot: string
-    carrier: string
-    vehicle_reg: string
-    notes?: string
-  }) =>
-    request<import('../types').BookingRecord>('/api/fulfillment/bookings/create', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  updateBookingStatus: (id: number, status: string) =>
-    request<{ success: boolean }>('/api/fulfillment/bookings/status', {
-      method: 'POST',
-      body: JSON.stringify({ id, status }),
-    }),
-  deleteBooking: (id: number) =>
-    request<{ success: boolean }>(`/api/fulfillment/bookings/delete?id=${id}`, {
-      method: 'POST',
-    }),
+  ...storeActions(send),
+  getVersion: () => send<{ version: string }>('/api/version'),
   // Online member account; remote session stays in the Go process.
-  getAccountStatus: () => request<AccountStatus>('/api/account/status'),
-  refreshAccount: () => request<AccountStatus>('/api/account/refresh', { method: 'POST', body: '{}' }),
+  getAccountStatus: () => send<AccountStatus>('/api/account/status'),
+  refreshAccount: () => send<AccountStatus>('/api/account/refresh', { method: 'POST', body: '{}' }),
   loginAccount: (identifier: string, password: string) =>
-    request<AccountStatus>('/api/account/login', { method: 'POST', body: JSON.stringify({ identifier, password }) }),
+    send<AccountStatus>('/api/account/login', { method: 'POST', body: JSON.stringify({ identifier, password }) }),
   registerAccount: (username: string, email: string, password: string) =>
-    request<{ ok: boolean }>('/api/account/register', { method: 'POST', body: JSON.stringify({ username, email, password }) }),
-  logoutAccount: () => request<AccountStatus>('/api/account/logout', { method: 'POST', body: '{}' }),
+    send<{ ok: boolean }>('/api/account/register', { method: 'POST', body: JSON.stringify({ username, email, password }) }),
+  logoutAccount: () => send<AccountStatus>('/api/account/logout', { method: 'POST', body: '{}' }),
 
   // Automatic Updater
   checkUpdate: (force = false) =>
-    request<UpdateInfo>(`/api/updater/check${force ? '?force=true' : ''}`),
+    send<UpdateInfo>(`/api/updater/check${force ? '?force=true' : ''}`),
   applyUpdate: (payload?: { proxy?: boolean; download_url?: string }) =>
-    request<{ success: boolean; message: string }>('/api/updater/apply', {
+    send<{ success: boolean; message: string }>('/api/updater/apply', {
       method: 'POST',
       body: JSON.stringify(payload || {}),
     }),
-  getUpdateProgress: () => request<UpdateProgress>('/api/updater/progress'),
+  getUpdateProgress: () => send<UpdateProgress>('/api/updater/progress'),
 }
+
+// Each mounted workspace owns this client, including callbacks that resume
+// after an await (for example FileReader and multi-step fulfillment edits).
+export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
+  if (!storeId || storeId.trim() !== storeId) throw new Error('缺少有效的店铺 ID')
+  const overview = storeId === 'all'
+
+  function rowStore(owner?: string) {
+    const id = owner ?? storeId
+    if (!id || id === 'all' || (!overview && id !== storeId)) throw new Error('请选择记录所属的店铺')
+    return id
+  }
+
+  const request = <T>(url: string, options?: RequestInit, owner?: string) => {
+    if (overview) throw new Error('请进入单店工作台操作')
+    return send<T>(url, { ...options, signal }, rowStore(owner))
+  }
+  const read = <T>(url: string) => send<T>(url, { signal }, storeId)
+
+  return {
+    storeId,
+    overview,
+    signal,
+    ...storeActions(request),
+    batchReprice: (action: 'start' | 'stop' | 'pause') =>
+      send<{ success: boolean; results: string[] }>(`/api/reprice/${action}_all`, { method: 'POST', signal }, 'all'),
+    getConfig: () => request<SystemConfig>('/api/config'),
+    updateConfig: (config: SystemConfig) =>
+      request<{ success: boolean; message: string }>('/api/config', {
+        method: 'POST',
+        body: JSON.stringify(config),
+      }),
+    testAuth: () =>
+      request<{ success: boolean; message: string; total_offers: number }>('/api/test_auth', {
+        method: 'POST',
+      }),
+
+    // Repricing Engine & Offers
+    getOffers: (sync = false) =>
+      read<{ success: boolean; total: number; offers: OfferViewModel[]; source?: string; auto_updated_min_count?: number }>(
+        sync ? '/api/offers?sync=true' : '/api/offers'
+      ),
+    saveTargets: (offers: OfferViewModel[]) => {
+      const stores: Record<string, Record<string, TargetConfig>> = Object.create(null)
+      for (const offer of offers) {
+        const id = rowStore(offer.store_id)
+        const targets = stores[id] ??= Object.create(null)
+        targets[offer.key] = {
+          selected: offer.selected,
+          min_price: offer.min_price || 0,
+          max_price: offer.max_price || 0,
+          store_id: id,
+        }
+      }
+      return send<{ success: boolean; message: string }>(overview ? '/api/targets/batch' : '/api/targets', {
+        method: 'POST',
+        signal,
+        body: JSON.stringify(overview ? { stores } : stores[storeId] ?? {}),
+      }, storeId)
+    },
+    startReprice: () => request<{ success: boolean; message: string }>('/api/reprice/start', { method: 'POST' }),
+    pauseReprice: () => request<{ success: boolean; message: string }>('/api/reprice/pause', { method: 'POST' }),
+    stopReprice: () => request<{ success: boolean; message: string }>('/api/reprice/stop', { method: 'POST' }),
+    getRepriceStatus: () => read<EngineStatus>('/api/reprice/status'),
+
+    // Follow Selling
+    uploadFollowExcel: async (file: File) => {
+      // Read the file before sending it: desktop WebViews can mishandle
+      // file-backed multipart bodies passed through the Wails asset server.
+      const fileData = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => {
+          const result = reader.result
+          if (typeof result !== 'string' || !result.includes(',')) {
+            reject(new Error('文件读取失败，请重新选择 Excel 文件'))
+            return
+          }
+          resolve(result.slice(result.indexOf(',') + 1))
+        }
+        reader.onerror = () => reject(reader.error || new Error('文件读取失败'))
+        reader.onabort = () => reject(new Error('文件读取已取消'))
+        reader.readAsDataURL(file)
+      })
+      return request<{ success: boolean; total: number; items: FollowItem[] }>('/api/follow/upload', {
+        method: 'POST',
+        body: JSON.stringify({ file_data: fileData, file_size: file.size }),
+      })
+    },
+    startFollowBatch: (items: FollowItem[]) =>
+      request<{ success: boolean; message: string }>('/api/follow/start', {
+        method: 'POST',
+        body: JSON.stringify({ items }),
+      }),
+
+    // Logs
+    getLogsHistory: () => read<LogEntry[]>('/api/logs/history'),
+
+    // Official Seller API
+    getOfficialOffers: (page = 1, pageSize = 50, filter = '') =>
+      request<OfficialOffersResponse>(
+        `/api/official/offers?page=${page}&page_size=${pageSize}${filter ? `&filter=${encodeURIComponent(filter)}` : ''}`
+      ),
+    getOfficialOffersCount: () => read<{ count: number }>('/api/official/offers/count'),
+    updateOfficialOffer: (
+      offerId: string | number | undefined,
+      payload: {
+        tsin_id?: string
+        selling_price?: number
+        rrp?: number
+        leadtime_days?: number
+        status?: string
+        store_id?: string
+        min_price?: number
+        target_key?: string
+      },
+      owner?: string
+    ) => {
+      const id = rowStore(owner ?? payload.store_id)
+      if (payload.store_id !== undefined && payload.store_id !== id) throw new Error('商品店铺不匹配')
+      return send<{ success: boolean; message: string }>('/api/official/offers/update', {
+        method: 'POST',
+        signal,
+        body: JSON.stringify({ ...payload, offer_id: offerId === undefined ? undefined : String(offerId), store_id: id }),
+      }, id)
+    },
+    getOfficialSales: (page = 1, pageSize = 50, startDate = '', endDate = '') =>
+      request<SalesResponse>(
+        `/api/official/sales?page=${page}&page_size=${pageSize}${startDate ? `&start_date=${startDate}` : ''}${endDate ? `&end_date=${endDate}` : ''}`
+      ),
+    getOfficialSalesSummary: () => read<SalesSummaryItem[]>('/api/official/sales/summary'),
+    getOfficialSalesOrders: (startDate = '', endDate = '', page = 1, pageSize = 50) =>
+      read<SalesOrdersResponse>(
+        `/api/official/sales/orders?page=${page}&page_size=${pageSize}${startDate ? `&start_date=${startDate}` : ''}${endDate ? `&end_date=${endDate}` : ''}`
+      ),
+    getOfficialCustomerInvoices: (orderId: number, owner?: string) =>
+      send<{ documents: InvoiceDocument[] }>(`/api/official/sales/orders/invoices?order_id=${orderId}`, { signal }, rowStore(owner)),
+    downloadInvoice: async (orderId: number, documentId: number, owner?: string) => {
+      const response = await fetchResponse(
+        `/api/official/sales/orders/invoices?order_id=${orderId}&document_id=${documentId}`,
+        { signal }, rowStore(owner)
+      )
+      const file = await response.blob()
+      signal.throwIfAborted()
+      return file
+    },
+    getOfficialStockCounts: () => read<StockCounts>('/api/official/stock/counts'),
+    getOfficialStockHealth: () => read<StockHealthStats>('/api/official/stock/health'),
+
+    // Official Single Offer & Batch Operations
+    getOfficialSingleOffer: (identifier: string) =>
+      request<any>(`/api/official/offers/single?identifier=${encodeURIComponent(identifier)}`),
+    createOfficialOffer: (payload: {
+      barcode: string
+      sku?: string
+      selling_price: number
+      rrp?: number
+      leadtime_days?: number
+      leadtime_stock?: any[]
+    }) =>
+      request<{ success: boolean; result?: any }>('/api/official/offers/create', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    setOfficialOfferStatus: (identifier: string, action: 'Disable' | 'Re-enable') =>
+      request<{ success: boolean; identifier: string; action: string }>('/api/official/offers/status', {
+        method: 'POST',
+        body: JSON.stringify({ identifier, action }),
+      }),
+    createOfficialBatch: (offers: any[], actionType = 'batch_update') =>
+      request<{ batch_id: number | string; status: { id: number; description: string } }>(
+        '/api/official/offers/batch',
+        {
+          method: 'POST',
+          body: JSON.stringify({ offers, action_type: actionType }),
+        }
+      ),
+    getOfficialBatchStatus: (batchId: string | number) =>
+      request<import('../types').BatchStatusResponse>(
+        `/api/official/offers/batch/status?batch_id=${encodeURIComponent(batchId)}`
+      ),
+    getOfficialBatchList: (limit = 50) =>
+      read<import('../types').BatchJobRecord[]>(`/api/official/offers/batch/list?limit=${limit}`),
+
+    // SQLite Database Histories
+    getRepriceHistory: (limit = 50) =>
+      read<import('../types').RepriceHistoryRecord[]>(`/api/reprice/history?limit=${limit}`),
+    getFollowHistory: (limit = 50) =>
+      read<import('../types').FollowHistoryRecord[]>(`/api/follow/history?limit=${limit}`),
+
+    // Inbound & Order Fulfillment
+    getLeadtimeOrders: () =>
+      request<{ total: number; items: import('../types').LeadtimeOrderItem[] }>('/api/fulfillment/leadtime-orders'),
+    getShipments: (status?: string) =>
+      request<import('../types').ShipmentRecord[]>(`/api/fulfillment/shipments${status ? `?status=${status}` : ''}`),
+    createShipment: (payload: {
+      shipment_number?: string
+      destination_dc?: string
+      notes?: string
+      status?: string
+      items: import('../types').ShipmentItemRecord[]
+    }) =>
+      request<import('../types').ShipmentRecord>('/api/fulfillment/shipments/create', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    updateShipmentStatus: (id: number, status: string) =>
+      request<{ success: boolean }>('/api/fulfillment/shipments/status', {
+        method: 'POST',
+        body: JSON.stringify({ id, status }),
+      }),
+    deleteShipment: (id: number) =>
+      request<{ success: boolean }>(`/api/fulfillment/shipments/delete?id=${id}`, {
+        method: 'POST',
+      }),
+    updateShipmentItem: (payload: {
+      item_id: number
+      ship_qty: number
+      leadtime_stock: number
+      actual_weight: number
+      volumetric_weight: number
+      weigh_status: string
+    }) =>
+      request<{ success: boolean }>('/api/fulfillment/shipments/item/update', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    quickUpdateOffer: (payload: {
+      offer_id?: string
+      tsin?: string
+      selling_price?: number
+      rrp?: number
+      weight_kg?: number
+      leadtime_stock?: number
+    }) =>
+      request<{ success: boolean; message: string }>('/api/fulfillment/offer/quick-update', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    getBookings: () => request<import('../types').BookingRecord[]>('/api/fulfillment/bookings'),
+    createBooking: (payload: {
+      shipment_id?: number
+      dc: string
+      booking_date: string
+      time_slot: string
+      carrier: string
+      vehicle_reg: string
+      notes?: string
+    }) =>
+      request<import('../types').BookingRecord>('/api/fulfillment/bookings/create', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    updateBookingStatus: (id: number, status: string) =>
+      request<{ success: boolean }>('/api/fulfillment/bookings/status', {
+        method: 'POST',
+        body: JSON.stringify({ id, status }),
+      }),
+    deleteBooking: (id: number) =>
+      request<{ success: boolean }>(`/api/fulfillment/bookings/delete?id=${id}`, {
+        method: 'POST',
+      }),
+  }
+}
+
+export type WorkspaceApi = ReturnType<typeof createWorkspaceApi>
