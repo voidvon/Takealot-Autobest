@@ -31,6 +31,14 @@ export interface WarehouseStockDetail {
   quantity_available: number
 }
 
+export interface LeadtimeStockDetail {
+  merchant_warehouse: {
+    warehouse_id: number
+    name: string
+  }
+  quantity_available: number
+}
+
 export interface OfficialOfferItem {
   offer_id: number
   tsin_id: number
@@ -40,6 +48,8 @@ export interface OfficialOfferItem {
   selling_price: number
   rrp: number
   leadtime_days: number
+  leadtime_stock?: LeadtimeStockDetail[]
+  leadtime_stock_total?: number
   status: string
   title: string
   offer_url: string
@@ -60,6 +70,8 @@ export interface OfficialOffersResponse {
   page_number: number
   total_results: number
   offers: OfficialOfferItem[]
+  store_id?: string
+  store_name?: string
 }
 
 export interface SaleItem {
@@ -155,11 +167,9 @@ export interface Store {
   is_active: boolean
   price_decrease_step: number
   price_increase_step: number
-  rrp_percentage: number
   interval_minutes: number
   bulk_stock: number
   max_fetch_offers: number
-  min_price_ratio?: number
   proxy_url?: string
   created_at?: string
   updated_at?: string
@@ -171,15 +181,19 @@ export interface EngineStatus {
   store_name?: string
   is_running: boolean
   is_paused: boolean
+  verification_required?: boolean
+  membership_verification_required?: boolean
   total_checked: number
   total_repriced: number
   countdown_seconds: number
-  last_run_time: string
+  last_run_time: string | null
+  next_run_time?: string | null
 }
 
 export interface LogEntry {
   time: string
-  level: 'INFO' | 'WARN' | 'ERROR' | 'SUCCESS'
+  timestamp?: string
+  level: 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' | 'SUCCESS'
   message: string
   store_id?: string
   store_name?: string
@@ -192,15 +206,19 @@ export interface TargetConfig {
   store_id?: string
 }
 
+export interface VariantPriceConfig {
+  key: string
+  min_price: number
+  max_price: number
+}
+
 export interface SystemConfig {
   authorization: string
   price_decrease_step: number
   price_increase_step: number
-  rrp_percentage: number
   interval_minutes: number
   bulk_stock: number
   max_fetch_offers: number
-  min_price_ratio?: number
   targets: Record<string, TargetConfig>
 }
 
@@ -208,9 +226,30 @@ export interface FollowItem {
   url: string
   stock: number
   min_price: number
+  max_price?: number
+  selling_price?: number
+  tsin_id?: string
+}
+
+export interface FollowVariant extends FollowItem {
+  tsin_id: string
+  plid: string
+  title: string
+  colour: string
+  size: string
+  best_price: number
+  can_follow: boolean
+  skip_reason: string
+}
+
+export interface FollowPreviewError {
+  row: number
+  url: string
+  message: string
 }
 
 export interface RepriceHistoryRecord {
+  store_id?: string
   id: number
   target_key: string
   tsin_id: string
@@ -250,25 +289,30 @@ export interface BatchJobRecord {
   updated_at: string
 }
 
+export interface BatchStatusItem {
+  offer?: {
+    offer_id: number
+    sku: string
+    selling_price?: number
+    rrp?: number
+    leadtime_days?: number
+    leadtime_stock?: LeadtimeStockDetail[]
+    status?: string
+  }
+  validation_errors?: Array<{
+    code: string
+    message: string
+  }>
+}
+
 export interface BatchStatusResponse {
   batch_id: number | string
   status: {
     id: number
     description: string
   }
-  results: Array<{
-    offer?: {
-      offer_id: number
-      sku: string
-      selling_price: number
-      rrp: number
-      status: string
-    }
-    validation_errors?: Array<{
-      code: string
-      message: string
-    }>
-  }>
+  result?: BatchStatusItem[]
+  results?: BatchStatusItem[]
 }
 
 export interface LeadtimeOrderItem {

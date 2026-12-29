@@ -22,7 +22,6 @@ import {
 
 interface SettingsTabProps {
   currentStore?: Store
-  storeCount: number
   onRefreshStores: () => Promise<void>
   onOpenAddStore?: () => void
   version?: string
@@ -33,7 +32,6 @@ interface SettingsTabProps {
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   currentStore,
-  storeCount,
   onRefreshStores,
   onOpenAddStore,
   version,
@@ -54,11 +52,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     is_active: true,
     price_decrease_step: 1,
     price_increase_step: 1,
-    rrp_percentage: 120,
     interval_minutes: 5,
     bulk_stock: 1,
     max_fetch_offers: 1000,
-    min_price_ratio: 2.0,
   })
 
   const [savingStore, setSavingStore] = useState(false)
@@ -82,11 +78,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     authorization: '',
     price_decrease_step: 1,
     price_increase_step: 1,
-    rrp_percentage: 120,
     interval_minutes: 5,
     bulk_stock: 1,
     max_fetch_offers: 1000,
-    min_price_ratio: 2.0,
     targets: {},
   })
   const [savingActive, setSavingActive] = useState(false)
@@ -97,11 +91,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         authorization: currentStore.authorization,
         price_decrease_step: currentStore.price_decrease_step,
         price_increase_step: currentStore.price_increase_step,
-        rrp_percentage: currentStore.rrp_percentage,
         interval_minutes: currentStore.interval_minutes,
         bulk_stock: currentStore.bulk_stock,
         max_fetch_offers: currentStore.max_fetch_offers,
-        min_price_ratio: currentStore.min_price_ratio || 2.0,
         targets: {},
       })
     }
@@ -123,11 +115,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       is_active: store.is_active,
       price_decrease_step: store.price_decrease_step,
       price_increase_step: store.price_increase_step,
-      rrp_percentage: store.rrp_percentage,
       interval_minutes: store.interval_minutes,
       bulk_stock: store.bulk_stock,
       max_fetch_offers: store.max_fetch_offers,
-      min_price_ratio: store.min_price_ratio || 2.0,
     })
     setIsEditOpen(true)
   }
@@ -153,10 +143,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   }
 
   const handleDeleteStore = async (store: Store) => {
-    if (storeCount <= 1) {
-      toast.warning('无法删除', '系统中至少保留一个店铺，无法删除最后一个店铺！')
-      return
-    }
     if (!confirm(`确定要删除店铺 [${store.name}] (ID: ${store.id}) 吗？\n删除后该店铺的历史监控记录将被清理，此操作不可撤回。`)) {
       return
     }
@@ -279,10 +265,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <Button variant="outline" size="sm" onClick={() => handleTestExistingStore(currentStore)}
                 disabled={!currentStore.authorization} loading={testingStoreId === currentStore.id}>连通测试</Button>
               <Button variant="ghost" size="sm" onClick={() => openEditModal(currentStore)}><Edit2 />编辑</Button>
-              {storeCount > 1 && (
-                <Button variant="ghost" size="sm" onClick={() => handleDeleteStore(currentStore)}
+              <Button variant="ghost" size="sm" onClick={() => handleDeleteStore(currentStore)}
                   className="text-destructive"><Trash2 />删除</Button>
-              )}
             </div>
           </CardContent>
         </Card>
@@ -374,23 +358,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-foreground">
-                    零售价 (RRP) 浮动比例 (%)
-                  </label>
-                  <Input
-                    type="number"
-                    min="100"
-                    step="1"
-                    value={activeForm.rrp_percentage}
-                    onChange={(e) => setActiveForm({ ...activeForm, rrp_percentage: parseFloat(e.target.value) || 120 })}
-                    className="text-xs font-mono"
-                  />
-                  <p className="text-[11px] text-muted-foreground">
-                    以改价后售价为基准上浮比例 (例如 120%)
-                  </p>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-foreground">
                     自动调价巡检轮询间隔 (分钟)
                   </label>
                   <Input
@@ -437,23 +404,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     拉取自身有效在售商品的最大件数
                   </p>
                 </div>
-
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-foreground">
-                    底价折算倍数 (除数)
-                  </label>
-                  <Input
-                    type="number"
-                    min="0.1"
-                    step="0.1"
-                    value={activeForm.min_price_ratio || 2.0}
-                    onChange={(e) => setActiveForm({ ...activeForm, min_price_ratio: parseFloat(e.target.value) || 2.0 })}
-                    className="text-xs font-mono"
-                  />
-                  <p className="text-[11px] text-muted-foreground">
-                    手动修改售价时自动以此倍数计算底价 (如售价 R200 ÷ 2 = 底价 R100)
-                  </p>
-                </div>
               </div>
 
               <div className="flex items-center justify-end pt-3 border-t border-border/60">
@@ -476,7 +426,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <CardTitle className="text-sm font-semibold">软件版本与自动更新</CardTitle>
             </div>
             <Badge variant="secondary" className="font-mono text-xs">
-              v{(version || '0.2.0').replace(/^v/, '')}
+              v{(version || '0.2.1').replace(/^v/, '')}
             </Badge>
           </div>
           <CardDescription className="text-xs">
@@ -489,7 +439,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <div className="flex items-center gap-2">
                 <span className="font-medium text-foreground">当前运行版本:</span>
                 <span className="font-mono font-semibold text-primary">
-                  v{(version || '0.2.0').replace(/^v/, '')}
+                  v{(version || '0.2.1').replace(/^v/, '')}
                 </span>
                 {updateInfo?.has_update ? (
                   <Badge variant="success" className="text-[10px] px-1.5 py-0 h-4">
@@ -582,7 +532,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             />
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+          <div className="grid grid-cols-3 gap-3 pt-2">
             <div className="space-y-1">
               <label className="text-[11px] text-muted-foreground">降价步长 (R)</label>
               <Input
@@ -610,17 +560,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 min="1"
                 value={storeForm.interval_minutes || 5}
                 onChange={(e) => setStoreForm({ ...storeForm, interval_minutes: parseInt(e.target.value) || 5 })}
-                className="text-xs font-mono h-8"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-[11px] text-muted-foreground">底价折算倍数</label>
-              <Input
-                type="number"
-                min="0.1"
-                step="0.1"
-                value={storeForm.min_price_ratio || 2.0}
-                onChange={(e) => setStoreForm({ ...storeForm, min_price_ratio: parseFloat(e.target.value) || 2.0 })}
                 className="text-xs font-mono h-8"
               />
             </div>

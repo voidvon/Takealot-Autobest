@@ -13,6 +13,9 @@ import type {
   StockCounts,
   StockHealthStats,
   FollowItem,
+  FollowVariant,
+  FollowPreviewError,
+  VariantPriceConfig,
   TargetConfig,
   AccountStatus,
   UpdateInfo,
@@ -99,6 +102,11 @@ export const api = {
     send<AccountStatus>('/api/account/login', { method: 'POST', body: JSON.stringify({ identifier, password }) }),
   registerAccount: (username: string, email: string, password: string) =>
     send<{ ok: boolean }>('/api/account/register', { method: 'POST', body: JSON.stringify({ username, email, password }) }),
+  changeAccountPassword: (oldPassword: string, newPassword: string) =>
+    send<{ success: boolean; message: string }>('/api/account/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+    }),
   logoutAccount: () => send<AccountStatus>('/api/account/logout', { method: 'POST', body: '{}' }),
 
   // Automatic Updater
@@ -150,7 +158,7 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
 
     // Repricing Engine & Offers
     getOffers: (sync = false) =>
-      read<{ success: boolean; total: number; offers: OfferViewModel[]; source?: string; auto_updated_min_count?: number }>(
+      read<{ success: boolean; total: number; offers: OfferViewModel[]; source?: string }>(
         sync ? '/api/offers?sync=true' : '/api/offers'
       ),
     saveTargets: (offers: OfferViewModel[]) => {
@@ -171,6 +179,12 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
         body: JSON.stringify(overview ? { stores } : stores[storeId] ?? {}),
       }, storeId)
     },
+    saveVariantPrices: (items: VariantPriceConfig[], owner: string) =>
+      send<{ success: boolean; message: string }>('/api/targets/prices', {
+        method: 'POST',
+        signal,
+        body: JSON.stringify({ items }),
+      }, rowStore(owner)),
     startReprice: () => request<{ success: boolean; message: string }>('/api/reprice/start', { method: 'POST' }),
     pauseReprice: () => request<{ success: boolean; message: string }>('/api/reprice/pause', { method: 'POST' }),
     stopReprice: () => request<{ success: boolean; message: string }>('/api/reprice/stop', { method: 'POST' }),
@@ -199,6 +213,11 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
         body: JSON.stringify({ file_data: fileData, file_size: file.size }),
       })
     },
+    previewFollowBatch: (items: FollowItem[]) =>
+      request<{ success: boolean; variants: FollowVariant[]; errors: FollowPreviewError[] }>('/api/follow/preview', {
+        method: 'POST',
+        body: JSON.stringify({ items }),
+      }),
     startFollowBatch: (items: FollowItem[]) =>
       request<{ success: boolean; message: string }>('/api/follow/start', {
         method: 'POST',
@@ -213,17 +232,17 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
       request<OfficialOffersResponse>(
         `/api/official/offers?page=${page}&page_size=${pageSize}${filter ? `&filter=${encodeURIComponent(filter)}` : ''}`
       ),
+    getAllOfficialOffers: (maxItems = 10000) =>
+      request<OfficialOffersResponse>(`/api/official/offers/all?max_items=${maxItems}`),
     getOfficialOffersCount: () => read<{ count: number }>('/api/official/offers/count'),
     updateOfficialOffer: (
       offerId: string | number | undefined,
       payload: {
         tsin_id?: string
         selling_price?: number
-        rrp?: number
         leadtime_days?: number
         status?: string
         store_id?: string
-        min_price?: number
         target_key?: string
       },
       owner?: string
@@ -266,7 +285,6 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
       barcode: string
       sku?: string
       selling_price: number
-      rrp?: number
       leadtime_days?: number
       leadtime_stock?: any[]
     }) =>
@@ -341,7 +359,6 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
       offer_id?: string
       tsin?: string
       selling_price?: number
-      rrp?: number
       weight_kg?: number
       leadtime_stock?: number
     }) =>

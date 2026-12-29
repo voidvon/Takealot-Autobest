@@ -1,10 +1,11 @@
+import type { ReactNode } from 'react'
 import type { EngineStatus, StoreSummary } from '../../types'
 import { StoreSwitcher } from './StoreSwitcher'
 import { WindowControls } from './WindowControls'
 import { WindowsControls } from './WindowsControls'
 import { Button } from '../ui/button'
 import { Badge } from '../ui/badge'
-import { ArrowLeft, Play, Pause, Square, Sparkles } from 'lucide-react'
+import { ArrowLeft, Play, Pause, Square, Sparkles, Plus } from 'lucide-react'
 import { formatMinutesSeconds } from '../../lib/countdown'
 
 interface HeaderProps {
@@ -22,6 +23,7 @@ interface HeaderProps {
   onStopAllReprice?: () => void
   updateInfo?: import('../../types').UpdateInfo | null
   onOpenUpdate?: () => void
+  sessionControl?: ReactNode
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -39,6 +41,7 @@ export const Header: React.FC<HeaderProps> = ({
   onStopAllReprice,
   updateInfo,
   onOpenUpdate,
+  sessionControl,
 }) => {
 
   const overview = currentStoreId === 'all'
@@ -105,6 +108,11 @@ export const Header: React.FC<HeaderProps> = ({
               />
             </div>
           )}
+          {stores.length === 0 && onOpenAddStore && (
+            <Button variant="outline" size="sm" onClick={onOpenAddStore} className="gap-1.5 text-xs h-8">
+              <Plus className="h-3.5 w-3.5" />添加店铺
+            </Button>
+          )}
         </div>
 
         {/* Engine Live Metrics & Controls */}
@@ -112,6 +120,7 @@ export const Header: React.FC<HeaderProps> = ({
           className="flex items-center gap-2 sm:gap-3 shrink-0"
           style={{ '--wails-draggable': 'no-drag', WebkitAppRegion: 'no-drag' } as React.CSSProperties}
         >
+          {sessionControl}
           {/* Quick Metrics */}
           <div className="hidden xl:flex items-center gap-4 pr-3 border-r border-border text-xs shrink-0">
             <div className="flex items-center gap-1.5">
@@ -122,11 +131,11 @@ export const Header: React.FC<HeaderProps> = ({
                 </Badge>
               ) : status.is_paused ? (
                 <Badge variant="warning" dot className="text-[10px] h-4.5">
-                  已暂停
+                  {status.membership_verification_required ? '等待会员验证' : status.verification_required ? '等待验证' : '已暂停'}
                 </Badge>
               ) : (
                 <Badge variant="success" dot className="text-[10px] h-4.5">
-                  巡检中
+                  {status.next_run_time ? '等待下轮' : '巡检中'}
                 </Badge>
               )}
             </div>
@@ -134,7 +143,9 @@ export const Header: React.FC<HeaderProps> = ({
             <div className="flex items-center gap-1.5">
               <span className="text-muted-foreground text-[11px]">下次轮询:</span>
               <span className="font-mono text-foreground font-semibold text-xs">
-                {status.is_running && !status.is_paused ? formatMinutesSeconds(status.countdown_seconds) : '--:--'}
+                {status.is_running && !status.is_paused
+                  ? status.next_run_time ? formatMinutesSeconds(status.countdown_seconds) : '本轮执行中'
+                  : '--:--'}
               </span>
             </div>
 
@@ -153,6 +164,7 @@ export const Header: React.FC<HeaderProps> = ({
                 variant="default"
                 size="sm"
                 onClick={onStartReprice}
+                disabled={stores.length === 0}
                 loading={loadingAction}
                 className="gap-1.5 text-xs h-8"
               >
@@ -165,6 +177,7 @@ export const Header: React.FC<HeaderProps> = ({
                   variant="outline"
                   size="sm"
                   onClick={onPauseReprice}
+                  disabled={status.is_paused && (status.membership_verification_required || status.verification_required)}
                   loading={loadingAction}
                   className="gap-1.5 text-xs h-8"
                 >

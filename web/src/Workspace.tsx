@@ -1,3 +1,4 @@
+import { BrowserSessions } from './components/session/BrowserSessions'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api as management } from './api/client'
 import { useWorkspaceApi } from './api/workspace'
@@ -45,7 +46,7 @@ export default function Workspace({
   const [currentStore, setCurrentStore] = useState<Store>()
   const [detailError, setDetailError] = useState('')
   const [revision, setRevision] = useState(0)
-  const needsDetail = currentStoreId !== 'all' && ['settings', 'repricer', 'catalog'].includes(activeTab)
+  const needsDetail = currentStoreId !== 'all' && activeTab === 'settings'
 
   useEffect(() => {
     if (!needsDetail) return
@@ -154,6 +155,7 @@ export default function Workspace({
       <Header
         version={version}
         status={status}
+        sessionControl={<BrowserSessions stores={stores} currentStoreId={currentStoreId} eligible={!!accountStatus?.eligible} />}
         onStartReprice={() => control('start')}
         onPauseReprice={() => control('pause')}
         onStopReprice={() => control('stop')}
@@ -213,11 +215,9 @@ export default function Workspace({
             />
           )}
 
-          {activeTab === 'repricer' && (!needsDetail || currentStore) && (
-            <RepricerTab currentStore={currentStore} onRefreshStores={loadStores} />
-          )}
+          {activeTab === 'repricer' && <RepricerTab />}
 
-          {activeTab === 'catalog' && currentStore && <CatalogTab currentStore={currentStore} />}
+          {activeTab === 'catalog' && !chooseStore && <CatalogTab />}
 
           {activeTab === 'sales' && <SalesTab storeName={summary?.name} />}
 
@@ -226,7 +226,6 @@ export default function Workspace({
           {activeTab === 'settings' && (!needsDetail || currentStore) && (
             <SettingsTab
               currentStore={currentStore}
-              storeCount={stores.length}
               onRefreshStores={loadStores}
               onOpenAddStore={onCreate}
               version={version}

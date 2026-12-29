@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"mime"
 	"net/http"
-	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -27,19 +25,21 @@ import (
 	"takealot/pkg/db"
 	"takealot/pkg/engine"
 	"takealot/pkg/updater"
+	"takealot/pkg/workspace"
 )
 
 type Server struct {
-	cfgMgr     *config.Manager
-	clientPool *api.ClientPool
-	eng        *engine.Engine
-	db         *db.DB
-	accountMgr *account.Manager
-	updaterMgr *updater.Manager
-	mux        *http.ServeMux
-	distFS     fs.FS
-	staticHTML []byte
-	version    string
+	cfgMgr      *config.Manager
+	clientPool  *api.ClientPool
+	eng         *engine.Engine
+	db          *db.DB
+	accountMgr  *account.Manager
+	updaterMgr  *updater.Manager
+	mux         *http.ServeMux
+	distFS      fs.FS
+	staticHTML  []byte
+	version     string
+	preferences *workspace.PreferencesStore
 }
 
 func NewServer(cfgMgr *config.Manager, clientPool *api.ClientPool, eng *engine.Engine, database *db.DB, accountMgr *account.Manager, updaterMgr *updater.Manager, distFS fs.FS, staticHTML []byte, version string) *Server {
@@ -93,16 +93,17 @@ func (s *Server) Handler() http.Handler {
 
 		path := r.URL.Path
 
-		// Account access and stop operations remain available without VIP.
+		// Account access, task status and stop operations remain available without VIP.
 		if !strings.HasPrefix(path, "/api/") ||
 			strings.HasPrefix(path, "/api/account/") || path == "/api/reprice/stop" || path == "/api/reprice/stop_all" || path == "/api/reprice/pause" || path == "/api/reprice/pause_all" ||
-			path == "/api/version" {
+			path == "/api/reprice/status" || path == "/api/version" || path == "/api/preferences" {
 			s.mux.ServeHTTP(w, r)
 			return
 		}
 
 		if s.accountMgr != nil && (path == "/api/reprice/start" || path == "/api/reprice/start_all" || path == "/api/follow/start") {
 			s.accountMgr.Refresh(r.Context())
+			s.eng.CheckMembership()
 		}
 		// Enforce online membership for business APIs.
 		if s.accountMgr != nil && !s.accountMgr.IsValid() {
@@ -124,11 +125,16 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes() {
 	s.mux.HandleFunc("/", s.handleIndex)
 	s.mux.HandleFunc("/api/version", s.handleVersion)
+	s.mux.HandleFunc("/api/preferences", s.handlePreferences)
 	s.mux.HandleFunc("/api/account/status", s.handleAccountStatus)
 	s.mux.HandleFunc("/api/account/login", s.handleAccountLogin)
 	s.mux.HandleFunc("/api/account/register", s.handleAccountRegister)
 	s.mux.HandleFunc("/api/account/logout", s.handleAccountLogout)
+	s.mux.HandleFunc("/api/account/change-password", s.handleAccountChangePassword)
 	s.mux.HandleFunc("/api/account/refresh", s.handleAccountRefresh)
+	s.mux.HandleFunc("/api/targets/prices", s.singleStore(s.handleTargetPrices))
+	s.mux.HandleFunc("/api/follow/preview", s.singleStore(s.handleFollowPreview))
+	s.mux.HandleFunc("/api/official/offers/all", s.singleStore(s.handleOfficialOffersAll))
 	s.mux.HandleFunc("/api/config", s.singleStore(s.handleConfig))
 	s.mux.HandleFunc("/api/test_auth", s.singleStore(s.handleTestAuth))
 	s.mux.HandleFunc("/api/offers", s.withOverview(s.handleOffers))
@@ -361,9 +367,7 @@ func (s *Server) handleAccountRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := s.accountMgr.Refresh(r.Context())
-	if !state.Eligible {
-		s.eng.StopAll()
-	}
+	s.eng.CheckMembership()
 	jsonResponse(w, 200, state)
 }
 func (s *Server) handleAccountLogin(w http.ResponseWriter, r *http.Request) {
@@ -383,9 +387,7 @@ func (s *Server) handleAccountLogin(w http.ResponseWriter, r *http.Request) {
 		accountError(w, err)
 		return
 	}
-	if !state.Eligible {
-		s.eng.StopAll()
-	}
+	s.eng.CheckMembership()
 	jsonResponse(w, 200, state)
 }
 func (s *Server) handleAccountRegister(w http.ResponseWriter, r *http.Request) {
@@ -417,6 +419,25 @@ func (s *Server) handleAccountLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonResponse(w, 200, s.accountMgr.GetStatus())
+}
+func (s *Server) handleAccountChangePassword(w http.ResponseWriter, r *http.Request) {
+	if !s.accountReady(w, r, "POST") {
+		return
+	}
+	var in struct {
+		OldPassword string `json:"old_password"`
+		NewPassword string `json:"new_password"`
+	}
+	if json.NewDecoder(r.Body).Decode(&in) != nil {
+		jsonResponse(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	s.eng.StopAll()
+	if err := s.accountMgr.ChangePassword(r.Context(), in.OldPassword, in.NewPassword); err != nil {
+		accountError(w, err)
+		return
+	}
+	jsonResponse(w, 200, map[string]any{"success": true, "message": "密码修改成功，请使用新密码重新登录"})
 }
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, store *db.Store) {
@@ -558,7 +579,10 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request, store *db.
 		if err == nil {
 			parsed := make([]OfferViewModel, 0, len(cached))
 			for _, c := range cached {
-				targetInfo := allTargets[c.StoreID+":"+c.Key]
+				targetInfo, exists := allTargets[c.StoreID+":"+c.Key]
+				if !exists {
+					targetInfo = allTargets[c.StoreID+":"+c.TSINID]
+				}
 				sName := storeNameMap[c.StoreID]
 				if sName == "" {
 					sName = c.StoreID
@@ -609,7 +633,10 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request, store *db.
 		if err == nil && len(cached) > 0 {
 			parsed := make([]OfferViewModel, 0, len(cached))
 			for _, c := range cached {
-				targetInfo := targets[c.Key]
+				targetInfo, exists := targets[c.Key]
+				if !exists {
+					targetInfo = targets[c.TSINID]
+				}
 				parsed = append(parsed, OfferViewModel{
 					Key:             c.Key,
 					TSINID:          c.TSINID,
@@ -662,48 +689,13 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request, store *db.
 		return
 	}
 
-	oldCachedMap := make(map[string]db.CachedOffer)
-	if s.db != nil {
-		oldCached, _ := s.db.LoadStoreCachedOffers(store.ID)
-		for _, c := range oldCached {
-			oldCachedMap[c.TSINID] = c
-		}
-	}
-
-	storeRatio := store.MinPriceRatio
-	if storeRatio <= 0 {
-		storeRatio = 2.0
-	}
-
-	autoUpdatedMinCount := 0
-
+	// 同步只更新平台商品数据，防亏底价必须由商家明确修改。
 	cachedItems := make([]db.CachedOffer, 0, len(rawOffers))
 	for _, item := range rawOffers {
 		tsinStr := strconv.FormatInt(item.TSINID, 10)
 		plidStr := api.AnyToString(item.TSIN.ProductlineID)
 		key := fmt.Sprintf("%s/%s", tsinStr, plidStr)
 		curPlatformPrice := int(item.SellingPrice)
-
-		// 检查平台后台价格是否发生了外部变动 (例如商家在 Takealot 官方后台修改了价格)
-		if oldItem, exists := oldCachedMap[tsinStr]; exists && oldItem.SellingPrice > 0 && curPlatformPrice > 0 {
-			if curPlatformPrice != oldItem.SellingPrice {
-				// 校验：是否是调价引擎自身刚刚调整的目标价格
-				lastEnginePrice, hasEnginePrice := s.db.GetLatestRepricePrice(store.ID, tsinStr)
-				if !hasEnginePrice || lastEnginePrice != curPlatformPrice {
-					// 确定为商家外部后台自主改价：自动按折算倍数刷新防亏底价
-					newMinPrice := int(math.Round(float64(curPlatformPrice) / storeRatio))
-					if newMinPrice <= 0 {
-						newMinPrice = 1
-					}
-					_ = s.db.UpdateTargetMinPrice(store.ID, key, newMinPrice)
-					autoUpdatedMinCount++
-					if s.eng != nil {
-						s.eng.Log(fmt.Sprintf("🛡️ 同步检测到平台后台零售价外部变动 (TSIN: %s, 原价: R%d -> 现价: R%d)，已按 %.1f 倍自动更新防亏底价为 R%d",
-							tsinStr, oldItem.SellingPrice, curPlatformPrice, storeRatio, newMinPrice), "INFO", store.ID, store.Name)
-					}
-				}
-			}
-		}
 
 		cachedItems = append(cachedItems, db.CachedOffer{
 			Key:             key,
@@ -726,7 +718,7 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request, store *db.
 	// 持久化到 SQLite（内部自动保留已有的竞品价格）
 	if s.db != nil {
 		_ = s.db.SaveStoreCachedOffers(store.ID, cachedItems)
-		// 重新加载 targets 以确保包含刚才自动更新的底价
+		// 同步期间可能有用户保存配置，重新读取以返回最新底价。
 		targets, _ = s.db.LoadStoreTargets(store.ID)
 	}
 
@@ -736,8 +728,8 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request, store *db.
 		if reloaded, err := s.db.LoadStoreCachedOffers(store.ID); err == nil && len(reloaded) > 0 {
 			parsed = make([]OfferViewModel, 0, len(reloaded))
 			for _, c := range reloaded {
-				targetInfo := targets[c.Key]
-				if targetInfo.MinPrice == 0 && targets[c.TSINID].MinPrice > 0 {
+				targetInfo, exists := targets[c.Key]
+				if !exists {
 					targetInfo = targets[c.TSINID]
 				}
 				parsed = append(parsed, OfferViewModel{
@@ -766,12 +758,59 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request, store *db.
 	}
 
 	jsonResponse(w, http.StatusOK, map[string]any{
-		"success":                true,
-		"total":                  len(parsed),
-		"offers":                 parsed,
-		"source":                 "live_sync",
-		"auto_updated_min_count": autoUpdatedMinCount,
+		"success": true,
+		"total":   len(parsed),
+		"offers":  parsed,
+		"source":  "live_sync",
 	})
+}
+
+func (s *Server) handleTargetPrices(w http.ResponseWriter, r *http.Request, store *db.Store) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Items []struct {
+			Key      string `json:"key"`
+			MinPrice int    `json:"min_price"`
+			MaxPrice int    `json:"max_price"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Items) == 0 {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "请提交有效的规格底价配置"})
+		return
+	}
+	cached, err := s.db.LoadStoreCachedOffers(store.ID)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "读取店铺规格失败"})
+		return
+	}
+	known := make(map[string]bool, len(cached))
+	for _, offer := range cached {
+		known[offer.Key] = true
+	}
+	targets := make(map[string]config.Target, len(req.Items))
+	for _, item := range req.Items {
+		if !known[item.Key] {
+			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "规格不属于当前店铺，请重新同步商品"})
+			return
+		}
+		if _, exists := targets[item.Key]; exists {
+			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "规格配置重复"})
+			return
+		}
+		if item.MinPrice <= 0 || item.MaxPrice < 0 || (item.MaxPrice > 0 && item.MaxPrice < item.MinPrice) {
+			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "底价须大于 0，封顶价不能低于底价"})
+			return
+		}
+		targets[item.Key] = config.Target{MinPrice: item.MinPrice, MaxPrice: item.MaxPrice}
+	}
+	if err := s.db.SaveStoreTargetPrices(store.ID, targets); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "规格底价保存失败"})
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "message": "规格底价和封顶价已保存"})
 }
 
 func (s *Server) handleRepriceStart(w http.ResponseWriter, r *http.Request, store *db.Store) {
@@ -808,6 +847,19 @@ func (s *Server) handleRepriceStartAll(w http.ResponseWriter, r *http.Request) {
 	}
 	if !matchesStore(r, "all") {
 		storeError(w, db.ErrStoreID)
+		return
+	}
+	if s.db == nil {
+		storeError(w, db.ErrStoreID)
+		return
+	}
+	stores, err := s.db.StoreSummaries()
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	if len(stores) == 0 {
+		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "请先添加店铺"})
 		return
 	}
 	results := s.eng.StartAll()
@@ -910,20 +962,31 @@ func (s *Server) handleFollowUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	header := rows[0]
-	urlIdx, stockIdx, minPriceIdx := 2, 0, 1
+	urlIdx, stockIdx, minPriceIdx, tsinIdx, priceIdx, maxPriceIdx := -1, -1, -1, -1, -1, -1
 	for idx, h := range header {
-		hu := strings.ToUpper(h)
-		if strings.Contains(hu, "URL") || strings.Contains(h, "链接") {
+		h = strings.TrimSpace(h)
+		hu := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(h, " ", ""), "_", ""))
+		if strings.Contains(hu, "URL") || strings.Contains(h, "链接") || hu == "PLID" {
 			urlIdx = idx
+		} else if strings.Contains(hu, "TSIN") {
+			tsinIdx = idx
+		} else if strings.Contains(h, "封顶") || strings.Contains(h, "最高") || hu == "MAXPRICE" {
+			maxPriceIdx = idx
+		} else if strings.Contains(h, "初始售价") || h == "售价" || hu == "SELLINGPRICE" {
+			priceIdx = idx
 		} else if strings.Contains(h, "库存") || strings.Contains(hu, "STOCK") {
 			stockIdx = idx
-		} else if strings.Contains(h, "最低") || strings.Contains(h, "底价") || strings.Contains(hu, "PRICE") {
+		} else if strings.Contains(h, "最低") || strings.Contains(h, "底价") || hu == "PRICE" || hu == "MINPRICE" {
 			minPriceIdx = idx
 		}
 	}
+	if urlIdx < 0 {
+		// Older three-column files used positional headers.
+		urlIdx, stockIdx, minPriceIdx = 2, 0, 1
+	}
 
 	var items []engine.FollowItem
-	for _, row := range rows[1:] {
+	for rowIndex, row := range rows[1:] {
 		if urlIdx >= len(row) {
 			continue
 		}
@@ -931,24 +994,28 @@ func (s *Server) handleFollowUpload(w http.ResponseWriter, r *http.Request) {
 		if u == "" {
 			continue
 		}
-		stock := 1
-		if stockIdx < len(row) {
-			if s, err := strconv.Atoi(strings.TrimSpace(row[stockIdx])); err == nil && s > 0 {
-				stock = s
+		item := engine.FollowItem{URL: u, Stock: 1}
+		for _, field := range []struct {
+			index int
+			name  string
+			value *int
+		}{
+			{stockIdx, "库存", &item.Stock}, {minPriceIdx, "底价", &item.MinPrice},
+			{priceIdx, "初始售价", &item.SellingPrice}, {maxPriceIdx, "封顶价", &item.MaxPrice},
+		} {
+			if field.index >= 0 && field.index < len(row) && strings.TrimSpace(row[field.index]) != "" {
+				value, err := strconv.Atoi(strings.TrimSpace(row[field.index]))
+				if err != nil || value < 0 || (field.index == stockIdx && value == 0) {
+					jsonResponse(w, http.StatusBadRequest, map[string]any{"success": false, "error": fmt.Sprintf("Excel 第 %d 行的%s必须填写有效整数，库存须大于 0", rowIndex+2, field.name)})
+					return
+				}
+				*field.value = value
 			}
 		}
-		minP := 0
-		if minPriceIdx < len(row) {
-			if p, err := strconv.Atoi(strings.TrimSpace(row[minPriceIdx])); err == nil {
-				minP = p
-			}
+		if tsinIdx >= 0 && tsinIdx < len(row) {
+			item.TSINID = strings.TrimSpace(row[tsinIdx])
 		}
-
-		items = append(items, engine.FollowItem{
-			URL:      u,
-			Stock:    stock,
-			MinPrice: minP,
-		})
+		items = append(items, item)
 	}
 
 	jsonResponse(w, http.StatusOK, map[string]any{
@@ -967,28 +1034,44 @@ func (s *Server) handleFollowTemplate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	w.Header().Set("Content-Disposition", "attachment; filename=\"批量导入模板.xlsx\"")
 
-	// If file exists on disk, serve it directly
-	if data, err := os.ReadFile("批量导入模板.xlsx"); err == nil {
-		_, _ = w.Write(data)
-		return
-	}
-	if data, err := os.ReadFile("待上传摸板.xlsx"); err == nil {
-		_, _ = w.Write(data)
-		return
-	}
-
-	// Otherwise, dynamically generate standard template
+	// Always generate the current template; old on-disk templates lack per-variant columns.
 	f := excelize.NewFile()
 	defer f.Close()
 	sheet := f.GetSheetName(0)
 	_ = f.SetCellValue(sheet, "A1", "库存")
 	_ = f.SetCellValue(sheet, "B1", "最低价")
 	_ = f.SetCellValue(sheet, "C1", "URL")
+	_ = f.SetCellValue(sheet, "D1", "TSIN（可选）")
+	_ = f.SetCellValue(sheet, "E1", "初始售价（可选）")
+	_ = f.SetCellValue(sheet, "F1", "封顶价（可选）")
 	_ = f.SetCellValue(sheet, "A2", 10)
 	_ = f.SetCellValue(sheet, "B2", 150)
 	_ = f.SetCellValue(sheet, "C2", "https://www.takealot.com/mens-short-sleeve-serengeti-2-tone-bush-shirt/PLID60569699?colour_variant=Green&size=5XL")
+	_ = f.SetColWidth(sheet, "A", "B", 14)
+	_ = f.SetColWidth(sheet, "C", "C", 65)
+	_ = f.SetColWidth(sheet, "D", "F", 23)
 
 	_ = f.Write(w)
+}
+
+func (s *Server) handleFollowPreview(w http.ResponseWriter, r *http.Request, store *db.Store) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Items []engine.FollowItem `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Items) == 0 {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "请先导入商品链接"})
+		return
+	}
+	preview, err := s.eng.PreviewFollowBatch(r.Context(), store.ID, req.Items)
+	if err != nil {
+		jsonResponse(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "variants": preview.Variants, "errors": preview.Errors})
 }
 
 func (s *Server) handleFollowStart(w http.ResponseWriter, r *http.Request, store *db.Store) {
@@ -1009,6 +1092,10 @@ func (s *Server) handleFollowStart(w http.ResponseWriter, r *http.Request, store
 
 	if strings.TrimSpace(store.Authorization) == "" {
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "请先配置店铺 API 授权"})
+		return
+	}
+	if err := engine.ValidateFollowItems(req.Items); err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	ok, msg := s.eng.RunFollowBatch(storeID, req.Items)
@@ -1084,12 +1171,41 @@ func (s *Server) handleOfficialOffers(w http.ResponseWriter, r *http.Request, st
 	if client == nil {
 		return
 	}
-	res, err := client.GetOfficialOffers(page, pageSize, filter)
+	res, err := client.WithContext(r.Context()).GetOfficialOffers(page, pageSize, filter)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
 	jsonResponse(w, http.StatusOK, res)
+}
+
+func (s *Server) handleOfficialOffersAll(w http.ResponseWriter, r *http.Request, store *db.Store) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	maxItems, _ := strconv.Atoi(r.URL.Query().Get("max_items"))
+	if maxItems <= 0 || maxItems > 10000 {
+		maxItems = 10000
+	}
+
+	client := s.storeClient(w, store)
+	if client == nil {
+		return
+	}
+	res, err := client.WithContext(r.Context()).GetAllOfficialOffers(maxItems)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{
+		"page_size":     res.PageSize,
+		"page_number":   res.PageNumber,
+		"total_results": res.TotalResults,
+		"offers":        res.Offers,
+		"store_id":      store.ID,
+		"store_name":    store.Name,
+	})
 }
 
 func (s *Server) handleOfficialOffersCount(w http.ResponseWriter, r *http.Request, store *db.Store) {
@@ -1172,7 +1288,8 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 		payload["selling_price"] = *req.SellingPrice
 	}
 	if req.RRP != nil {
-		payload["rrp"] = *req.RRP
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "软件已停止修改参考划线价（RRP），请移除该字段后重试"})
+		return
 	}
 	if req.LeadtimeDays != nil {
 		payload["leadtime_days"] = *req.LeadtimeDays
@@ -1181,6 +1298,10 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 		payload["status"] = *req.Status
 	}
 	for k, v := range req.Extra {
+		if k == "rrp" || k == "selling_price" {
+			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "请使用实际售价字段改价，不支持附加售价或参考划线价"})
+			return
+		}
 		payload[k] = v
 	}
 
@@ -1188,6 +1309,12 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 		client := s.storeClient(w, store)
 		if client == nil {
 			return
+		}
+		if req.SellingPrice != nil {
+			if err := s.validateSellingPrice(store.ID, client, req.OfferID, req.TSINID, *req.SellingPrice); err != nil {
+				jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
 		}
 		offerID := req.OfferID
 		if offerID == "" {
@@ -1214,11 +1341,7 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 	}
 
 	if req.SellingPrice != nil && s.db != nil {
-		rrpVal := 0
-		if req.RRP != nil {
-			rrpVal = *req.RRP
-		}
-		if err := s.db.UpdateCachedOfferPrice(targetStoreID, cacheKey, *req.SellingPrice, rrpVal); err != nil {
+		if err := s.db.UpdateCachedOfferPrice(targetStoreID, cacheKey, *req.SellingPrice, 0); err != nil {
 			jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "平台参数已更新，但本地售价缓存保存失败: " + err.Error()})
 			return
 		}
@@ -1619,7 +1742,7 @@ func (s *Server) handleOfficialOfferCreate(w http.ResponseWriter, r *http.Reques
 		Barcode       string `json:"barcode"`
 		SKU           string `json:"sku"`
 		SellingPrice  int    `json:"selling_price"`
-		RRP           int    `json:"rrp"`
+		RRP           *int   `json:"rrp"`
 		LeadtimeDays  int    `json:"leadtime_days"`
 		LeadtimeStock []any  `json:"leadtime_stock"`
 	}
@@ -1637,8 +1760,9 @@ func (s *Server) handleOfficialOfferCreate(w http.ResponseWriter, r *http.Reques
 	if req.SKU != "" {
 		payload["sku"] = req.SKU
 	}
-	if req.RRP > 0 {
-		payload["rrp"] = req.RRP
+	if req.RRP != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "软件已停止填写参考划线价（RRP），请移除该字段后重试"})
+		return
 	}
 	if req.LeadtimeDays != 0 {
 		payload["leadtime_days"] = req.LeadtimeDays
@@ -1718,7 +1842,16 @@ func (s *Server) handleOfficialOfferBatch(w http.ResponseWriter, r *http.Request
 	if client == nil {
 		return
 	}
-	res, err := client.CreateOfficialBatch(req.Offers)
+	for _, offer := range req.Offers {
+		if fields, ok := offer.(map[string]any); ok {
+			if _, exists := fields["rrp"]; exists {
+				jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "软件已停止修改参考划线价（RRP），请从批量数据中移除该字段"})
+				return
+			}
+		}
+	}
+
+	res, err := client.WithContext(r.Context()).CreateOfficialBatch(req.Offers)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -1761,10 +1894,21 @@ func (s *Server) handleOfficialBatchStatus(w http.ResponseWriter, r *http.Reques
 	if client == nil {
 		return
 	}
-	res, err := client.GetOfficialBatch(batchID)
+	res, err := client.WithContext(r.Context()).GetOfficialBatch(batchID)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
+	}
+
+	// Takealot Swagger V2OfferBatch returns singular "result"; normalize both keys
+	// so existing UI views and new callers read batch item outcomes consistently.
+	items := res["result"]
+	if items == nil {
+		items = res["results"]
+	}
+	if items != nil {
+		res["result"] = items
+		res["results"] = items
 	}
 
 	// Update SQLite if db exists
@@ -1775,7 +1919,7 @@ func (s *Server) handleOfficialBatchStatus(w http.ResponseWriter, r *http.Reques
 				status = desc
 			}
 		}
-		summaryBytes, _ := json.Marshal(res["results"])
+		summaryBytes, _ := json.Marshal(items)
 		_ = s.db.UpdateStoreBatchJob(store.ID, batchID, status, string(summaryBytes))
 	}
 
@@ -2078,7 +2222,7 @@ func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request, 
 		OfferID       string  `json:"offer_id"`
 		TSIN          string  `json:"tsin"`
 		SellingPrice  int     `json:"selling_price"`
-		RRP           int     `json:"rrp"`
+		RRP           *int    `json:"rrp"`
 		WeightKg      float64 `json:"weight_kg"`
 		LeadtimeStock int     `json:"leadtime_stock"`
 		MinPrice      *int    `json:"min_price,omitempty"`
@@ -2086,6 +2230,11 @@ func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request, 
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "Invalid body"})
+		return
+	}
+
+	if req.RRP != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "软件已停止修改参考划线价（RRP），请移除该字段后重试"})
 		return
 	}
 
@@ -2107,7 +2256,10 @@ func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
-	cacheKey := targetOfferID
+	cacheKey := strings.TrimSpace(req.TSIN)
+	if cacheKey == "" {
+		cacheKey = targetOfferID
+	}
 	if client != nil && strings.TrimSpace(req.OfferID) == "" {
 		var err error
 		targetOfferID, err = client.GetOfferIDByTSIN(cacheKey)
@@ -2116,15 +2268,26 @@ func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
+	if req.SellingPrice < 0 {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "实际售价必须是大于 0 的整数"})
+		return
+	}
 	if req.SellingPrice > 0 {
-		if err := client.UpdateOfferPrice(targetOfferID, req.SellingPrice, req.RRP); err != nil {
+		if err := s.validateSellingPrice(storeID, client, targetOfferID, req.TSIN, req.SellingPrice); err != nil {
+			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+
+	if req.SellingPrice > 0 {
+		if err := client.UpdateOfferPrice(targetOfferID, req.SellingPrice); err != nil {
 			jsonResponse(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}
-		_ = s.db.UpdateCachedOfferPrice(storeID, cacheKey, req.SellingPrice, req.RRP)
+		_ = s.db.UpdateCachedOfferPrice(storeID, cacheKey, req.SellingPrice, 0)
 	}
 
-	// 2. 如果有更新底价 (商家手动改价时联动更新防亏底价)
+	// 2. Only an explicitly supplied floor may update protection; never derive it from selling price.
 	if req.MinPrice != nil && s.db != nil {
 		targetKey := strings.TrimSpace(req.TargetKey)
 		if targetKey == "" {

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react'
 import { useWorkspaceApi } from '../../api/workspace'
-import type { OfferViewModel, PriorityStatus, RepriceHistoryRecord, Store } from '../../types'
+import type { OfferViewModel, PriorityStatus, VariantPriceConfig, RepriceHistoryRecord } from '../../types'
+import { VariantPriceDialog } from './VariantPriceDialog'
 import { Card, CardHeader, CardTitle, CardContent } from '../ui/card'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
@@ -25,17 +26,21 @@ import {
   CloudDownload,
   PackageCheck,
   Calculator,
+  SlidersHorizontal,
 } from 'lucide-react'
 
-export interface RepricerTabProps {
-  currentStore?: Store
-  onRefreshStores?: () => Promise<void>
+function offerIdentity(offer: OfferViewModel): string {
+  return JSON.stringify([offer.store_id, offer.key])
 }
 
-export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefreshStores }) => {
-  const api = useWorkspaceApi()
-  const storeRatio = currentStore?.min_price_ratio && currentStore.min_price_ratio > 0 ? currentStore.min_price_ratio : 2.0
+function productIdentity(offer: OfferViewModel): string {
+  const plid = offer.plid?.replace(/^PLID/i, '').trim()
+  return plid && /^\d+$/.test(plid) && Number(plid) > 0
+    ? JSON.stringify([offer.store_id, 'PLID', plid]) : offerIdentity(offer)
+}
 
+export const RepricerTab: React.FC = () => {
+  const api = useWorkspaceApi()
   const [activeSubTab, setActiveSubTab] = useState<'status' | 'logs'>('status')
   const [loading, setLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
@@ -43,11 +48,25 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
   const [searchQuery, setSearchQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | PriorityStatus | 'selected'>('all')
   const [savingTargets, setSavingTargets] = useState(false)
-  // Updates create new objects only for changed rows. Keep the original
-  // references so saving an overview never resubmits another shop's data.
   const [savedOffers, setSavedOffers] = useState<OfferViewModel[]>([])
-  const changedOffers = offers.filter((offer, index) => offer !== savedOffers[index])
+  const changedOffers = useMemo(() => offers.filter((offer, index) => {
+    const saved = savedOffers[index]
+    return !saved || offer.selected !== saved.selected ||
+      offer.min_price !== saved.min_price || offer.max_price !== saved.max_price
+  }), [offers, savedOffers])
   const hasChanges = changedOffers.length > 0
+  const [variantOffers, setVariantOffers] = useState<OfferViewModel[] | null>(null)
+  // Use the full store list, so a search cannot hide sibling variants from the dialog.
+  const productVariants = useMemo(() => {
+    const groups = new Map<string, OfferViewModel[]>()
+    for (const offer of offers) {
+      const key = productIdentity(offer)
+      const group = groups.get(key) || []
+      group.push(offer)
+      groups.set(key, group)
+    }
+    return groups
+  }, [offers])
 
   // Running logs state
   const [historyRecords, setHistoryRecords] = useState<RepriceHistoryRecord[]>([])
@@ -68,9 +87,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
     open: boolean
     offer?: OfferViewModel
     newPrice?: number
-    newRrp?: number
-    newMinPrice?: number
-    autoCalcMinPrice?: boolean
+    error?: string
     saving?: boolean
   }>({ open: false })
 
@@ -80,7 +97,6 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
       const list = await api.getRepriceHistory(200)
       setHistoryRecords(list || [])
     } catch (err: any) {
-      if (api.signal.aborted) return
       console.error('获取调价运行日志失败:', err)
     } finally {
       setLogsLoading(false)
@@ -95,12 +111,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
       if (res.success && res.offers) {
         setOffers(res.offers)
         setSavedOffers(res.offers)
-        if (sync && res.auto_updated_min_count && res.auto_updated_min_count > 0) {
-          toast.success(
-            '同步完成，已自动刷新防亏底价',
-            `检测到平台后台零售价变动，已自动按折算倍数重新计算并更新了 ${res.auto_updated_min_count} 款商品的防亏底价！`
-          )
-        } else if (sync) {
+        if (sync) {
           toast.success('全量同步成功', `已成功从店铺同步 ${res.offers.length} 款商品数据`)
         }
       }
@@ -157,30 +168,39 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
   // Handlers for modifying targets
   const handleToggleSelect = (item: OfferViewModel) => {
     setOffers((prev) =>
-      prev.map((o) => (o === item ? { ...o, selected: !o.selected } : o))
+      prev.map((o) => (offerIdentity(o) === offerIdentity(item) ? { ...o, selected: !o.selected } : o))
     )
   }
 
   const handleMinPriceChange = (item: OfferViewModel, val: number) => {
     setOffers((prev) =>
-      prev.map((o) => (o === item ? { ...o, min_price: val } : o))
+      prev.map((o) => (offerIdentity(o) === offerIdentity(item) ? { ...o, min_price: val } : o))
     )
   }
 
   const handleMaxPriceChange = (item: OfferViewModel, val: number) => {
     setOffers((prev) =>
-      prev.map((o) => (o === item ? { ...o, max_price: val } : o))
+      prev.map((o) => (offerIdentity(o) === offerIdentity(item) ? { ...o, max_price: val } : o))
     )
   }
 
   const handleSelectAllFiltered = (selected: boolean) => {
-    const keys = new Set(filteredOffers)
+    const keys = new Set(filteredOffers.map(offerIdentity))
     setOffers((prev) =>
-      prev.map((o) => (keys.has(o) && o.selected !== selected ? { ...o, selected } : o))
+      prev.map((o) => (keys.has(offerIdentity(o)) ? { ...o, selected } : o))
     )
   }
 
   const handleSaveAllTargets = async () => {
+    const invalid = changedOffers.find((offer) =>
+      !Number.isInteger(offer.min_price || 0) || !Number.isInteger(offer.max_price || 0) ||
+      (offer.min_price || 0) < 0 || (offer.max_price || 0) < 0 ||
+      (offer.selected && !(offer.min_price > 0)) ||
+      ((offer.max_price || 0) > 0 && offer.max_price < offer.min_price))
+    if (invalid) {
+      toast.error('请先配置价格保护', `TSIN ${invalid.tsin_id}：勾选监控须设置正整数底价，封顶价不能低于底价`)
+      return
+    }
     setSavingTargets(true)
     try {
       const res = await api.saveTargets(changedOffers)
@@ -196,49 +216,49 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
     }
   }
 
-  // Handle manual price edit submit
+  const handleSaveVariantPrices = async (prices: VariantPriceConfig[]) => {
+    if (!variantOffers?.length) return
+    const storeID = variantOffers[0].store_id
+    if (!storeID) throw new Error('缺少规格所属的店铺')
+    const res = await api.saveVariantPrices(prices, storeID)
+    if (!res.success) throw new Error(res.message)
+    const saved = new Map(prices.map((price) => [price.key, price]))
+    const applyPrices = (previous: OfferViewModel[]) => previous.map((offer) => {
+      const price = offer.store_id === storeID ? saved.get(offer.key) : undefined
+      return price ? { ...offer, min_price: price.min_price, max_price: price.max_price } : offer
+    })
+    setOffers(applyPrices)
+    setSavedOffers(applyPrices)
+    toast.success('规格价格配置已保存', `已分别更新 ${prices.length} 个规格的底价和封顶价`)
+  }
+
+  // Selling price changes never recalculate saved limits or write RRP.
   const handleEditPriceSubmit = async () => {
-    if (!editOffer.offer || !editOffer.newPrice) return
-    setEditOffer((prev) => ({ ...prev, saving: true }))
-    try {
-      const payload: Parameters<typeof api.updateOfficialOffer>[1] = {
-        tsin_id: editOffer.offer.tsin_id,
-        min_price: editOffer.newMinPrice,
-        target_key: editOffer.offer.key,
-      }
-      if (editOffer.newPrice !== editOffer.offer.selling_price) payload.selling_price = editOffer.newPrice
-      if (editOffer.newRrp && editOffer.newRrp !== editOffer.offer.rrp) {
-        payload.rrp = editOffer.newRrp
-        payload.selling_price = editOffer.newPrice
-      }
-
-      // The monitoring key contains TSIN/PLID, not the seller's Offer ID.
-      // Resolve the actual offer in the owning store before updating its price.
-      await api.updateOfficialOffer(undefined, payload, editOffer.offer.store_id)
-
-      // Update local offers state immediately
-      setOffers((prev) =>
-        prev.map((o) =>
-          o.key === editOffer.offer!.key && o.store_id === editOffer.offer!.store_id
-            ? {
-                ...o,
-                selling_price: editOffer.newPrice!,
-                rrp: editOffer.newRrp || o.rrp,
-                min_price: editOffer.newMinPrice !== undefined ? editOffer.newMinPrice : o.min_price,
-              }
-            : o
-        )
-      )
-
-      toast.success(
-        '商品售价与防亏底价更新成功！',
-        `售价已更新为 R ${editOffer.newPrice}，防亏底价已同步更新为 R ${editOffer.newMinPrice || 0}`
-      )
+    if (!editOffer.offer || !Number.isSafeInteger(editOffer.newPrice) || !editOffer.newPrice || editOffer.newPrice <= 0) {
+      setEditOffer((prev) => ({ ...prev, error: '请输入大于 0 的整数售价' }))
+      return
+    }
+    const offer = editOffer.offer
+    if ((offer.min_price > 0 && editOffer.newPrice < offer.min_price) || (offer.max_price > 0 && editOffer.newPrice > offer.max_price)) {
+      setEditOffer((prev) => ({ ...prev, error: '售价超出已保存的保护范围，请在自动竞价列表中核对底价和封顶价' }))
+      return
+    }
+    if (editOffer.newPrice === offer.selling_price) {
       setEditOffer({ open: false })
-      loadOffers()
+      return
+    }
+    setEditOffer((prev) => ({ ...prev, saving: true, error: '' }))
+    try {
+      await api.updateOfficialOffer(undefined, {
+        tsin_id: offer.tsin_id,
+        selling_price: editOffer.newPrice,
+        target_key: offer.key,
+      }, offer.store_id)
+      toast.success('商品售价已更新', `售价 R ${editOffer.newPrice}，已保留底价和封顶价`)
+      setEditOffer({ open: false })
+      await loadOffers()
     } catch (err: any) {
-      if (api.signal.aborted) return
-      toast.error('修改价格失败', err.message)
+      setEditOffer((prev) => ({ ...prev, error: err.message || '修改价格失败，请重试' }))
     } finally {
       setEditOffer((prev) => ({ ...prev, saving: false }))
     }
@@ -250,17 +270,10 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
   const losingCount = offers.filter((o) => o.priority_status === 'losing').length
   const soloCount = offers.filter((o) => o.priority_status === 'solo').length
 
-  // Batch min-price modal state
+  // Batch min-price amounts are explicit and independent of market prices.
   const [batchMinPriceModalOpen, setBatchMinPriceModalOpen] = useState(false)
-  const [batchPriceBase, setBatchPriceBase] = useState<'selling_price' | 'rrp'>('rrp')
-  const [batchRatio, setBatchRatio] = useState<number>(storeRatio)
+  const [batchMinPrice, setBatchMinPrice] = useState<number>(0)
   const [batchScope, setBatchScope] = useState<'all' | 'selected'>('all')
-
-  useEffect(() => {
-    if (storeRatio > 0) {
-      setBatchRatio(storeRatio)
-    }
-  }, [storeRatio])
 
   const targetOffers = useMemo(() => {
     if (batchScope === 'selected' && totalMonitored > 0) {
@@ -276,8 +289,14 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
   const targetAllCount = targetOffers.length
 
   const handleApplyBatchMinPrice = (mode: 'empty_only' | 'overwrite_all') => {
-    if (batchRatio <= 0) {
-      toast.warning('请输入大于 0 的有效折算倍数！')
+    if (!Number.isSafeInteger(batchMinPrice) || batchMinPrice <= 0) {
+      toast.warning('请输入大于 0 的整数底价')
+      return
+    }
+    const conflicts = targetOffers.filter((offer) =>
+      (mode === 'overwrite_all' || offer.min_price <= 0) && offer.max_price > 0 && batchMinPrice > offer.max_price)
+    if (conflicts.length > 0) {
+      toast.warning('底价高于已有封顶价', `有 ${conflicts.length} 个规格存在冲突，请分别配置规格价格`)
       return
     }
 
@@ -292,16 +311,10 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
         return o
       }
 
-      const base = batchPriceBase === 'rrp' ? (o.rrp || o.selling_price) : o.selling_price
-      if (!base || base <= 0) {
-        return o
-      }
-
-      const calculatedMin = Math.max(1, Math.round(base / batchRatio))
       updatedCount++
       return {
         ...o,
-        min_price: calculatedMin,
+        min_price: batchMinPrice,
       }
     })
 
@@ -310,16 +323,9 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
       return
     }
 
-    // Also persist batchRatio to store configuration if changed
-    if (currentStore && batchRatio > 0 && batchRatio !== currentStore.min_price_ratio) {
-      api.updateStore({ id: currentStore.id, min_price_ratio: batchRatio }).then(() => {
-        if (onRefreshStores) onRefreshStores()
-      }).catch(err => { if (!api.signal.aborted) toast.error('保存折算倍数失败', err.message) })
-    }
-
     setOffers(updated)
     setBatchMinPriceModalOpen(false)
-    toast.success('保护底价计算并更新成功', `已为 ${updatedCount} 款商品计算并更新底价，请点击【保存已修改的配置】提交生效`)
+    toast.success('底价已填入列表', `已为 ${updatedCount} 款商品设置底价，请点击【保存已修改的配置】提交生效`)
   }
 
   return (
@@ -330,10 +336,10 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
           <RefreshCw className="h-3.5 w-3.5" />
           <span>刷新列表 (毫秒级)</span>
         </Button>
-        {!api.overview && <Button variant="outline" size="sm" onClick={() => loadOffers(true)} loading={syncing} className="gap-1.5 text-xs border-primary/40 text-primary hover:bg-primary/5">
+        <Button variant="outline" size="sm" onClick={() => loadOffers(true)} loading={syncing} className="gap-1.5 text-xs border-primary/40 text-primary hover:bg-primary/5">
           <CloudDownload className="h-3.5 w-3.5" />
           <span>从店铺全量同步商品</span>
-        </Button>}
+        </Button>
         <Button
           variant="outline"
           size="sm"
@@ -345,7 +351,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
           className="gap-1.5 text-xs border-blue-500/30 text-blue-600 dark:text-blue-400 hover:bg-blue-500/10"
         >
           <Calculator className="h-3.5 w-3.5" />
-          <span>最低价设置</span>
+          <span>批量设置底价</span>
         </Button>
         <Button
           variant={hasChanges ? 'default' : 'secondary'}
@@ -534,7 +540,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                 </TableHead>
                 <TableHead className="w-16 text-center">商品大图</TableHead>
                 <TableHead className="min-w-[240px]">商品基本信息</TableHead>
-                <TableHead className="text-center">当前售价 / RRP</TableHead>
+                <TableHead className="text-center">实际售价</TableHead>
                 <TableHead className="text-center">竞品最优价 / 差价</TableHead>
                 <TableHead className="text-center min-w-[170px]">防亏底价 / 封顶价</TableHead>
                 <TableHead className="text-center">战况态势</TableHead>
@@ -550,6 +556,8 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                 </TableRow>
               ) : (
                 filteredOffers.map((item) => {
+                  const siblings = productVariants.get(productIdentity(item)) || [item]
+                  const hasVariants = siblings.length > 1
                   const hasImage = !!item.image_url
                   const isWinning = item.priority_status === 'winning'
                   const isLosing = item.priority_status === 'losing'
@@ -559,7 +567,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
 
                   return (
                     <TableRow
-                      key={JSON.stringify([item.store_id, item.key])}
+                      key={offerIdentity(item)}
                       className={item.selected ? 'bg-muted/40' : undefined}
                     >
                       {/* Checkbox */}
@@ -640,13 +648,10 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                         </div>
                       </TableCell>
 
-                      {/* Current Selling Price & RRP */}
+                      {/* Current Selling Price */}
                       <TableCell className="text-center">
                         <div className="font-mono font-bold text-foreground text-sm">
                           {formatCurrency(item.selling_price)}
-                        </div>
-                        <div className="font-mono text-[11px] text-muted-foreground line-through">
-                          {item.rrp ? formatCurrency(item.rrp) : '-'}
                         </div>
                         <div className="text-[10px] text-muted-foreground">
                           库存: {item.stock ?? 0}
@@ -681,7 +686,19 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
 
                       {/* Guard Min / Max Price Inputs */}
                       <TableCell className="text-center">
-                        <div className="flex items-center justify-center gap-1.5">
+                        {hasVariants ? (
+                          <div className="space-y-1.5">
+                            <Button variant="outline" size="sm" onClick={() => setVariantOffers(siblings)}
+                              className="gap-1.5 text-xs" aria-label={`配置规格价格 PLID ${item.plid}`}>
+                              <SlidersHorizontal className="h-3.5 w-3.5" />
+                              配置规格价格（{siblings.length}）
+                            </Button>
+                            <div className="text-[10px] text-muted-foreground font-mono">
+                              本规格：{item.min_price > 0 ? formatCurrency(item.min_price) : '未设底价'}
+                              {' / '}{item.max_price > 0 ? formatCurrency(item.max_price) : '不限上限'}
+                            </div>
+                          </div>
+                        ) : <div className="flex items-center justify-center gap-1.5">
                           <div className="w-20">
                             <Input
                               type="number"
@@ -689,7 +706,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                               value={item.min_price || ''}
                               placeholder="底价"
                               onChange={(e) =>
-                                handleMinPriceChange(item, parseInt(e.target.value) || 0)
+                                handleMinPriceChange(item, Number(e.target.value) || 0)
                               }
                               className="w-full text-center h-8 text-xs font-mono font-semibold"
                               title="最低保护底价（R）：无论竞品降至何价，绝不突破此底价"
@@ -703,13 +720,13 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                               value={item.max_price || ''}
                               placeholder="封顶"
                               onChange={(e) =>
-                                handleMaxPriceChange(item, parseInt(e.target.value) || 0)
+                                handleMaxPriceChange(item, Number(e.target.value) || 0)
                               }
                               className="w-full text-center h-8 text-xs font-mono"
                               title="最高封顶价（R）：对手提价或独家时回升的最大上限"
                             />
                           </div>
-                        </div>
+                        </div>}
                         {item.min_price > 0 && item.selling_price < item.min_price && (
                           <div className="text-[10px] text-rose-500 font-medium mt-1 flex items-center justify-center gap-1">
                             <ShieldAlert className="h-3 w-3" />
@@ -743,14 +760,10 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                           variant="ghost"
                           size="sm"
                           onClick={() => {
-                            const calculatedMin = Math.max(1, Math.round(item.selling_price / storeRatio))
                             setEditOffer({
                               open: true,
                               offer: item,
                               newPrice: item.selling_price,
-                              newRrp: item.rrp,
-                              newMinPrice: item.min_price && item.min_price > 0 ? item.min_price : calculatedMin,
-                              autoCalcMinPrice: true,
                             })
                           }}
                           className="h-8 px-2 text-xs gap-1"
@@ -872,7 +885,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
                         {/* 5. 店铺 */}
                         <TableCell className="text-center whitespace-nowrap">
                           <Badge variant="outline" className="text-[11px] font-normal">
-                            {r.store_name || 'Huihengxin'}
+                            {r.store_name || r.store_id || '未记录店铺'}
                           </Badge>
                         </TableCell>
 
@@ -937,11 +950,15 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
         plid={previewImage.plid}
       />
 
+      {variantOffers && (
+        <VariantPriceDialog offers={variantOffers} onClose={() => setVariantOffers(null)} onSave={handleSaveVariantPrices} />
+      )}
+
       {/* Manual Quick Edit Modal */}
       <Dialog
         open={editOffer.open}
         onClose={() => setEditOffer({ open: false })}
-        title="手动修改商品售价与防亏底价"
+        title="修改实际售价"
         description={editOffer.offer?.title}
       >
         <div className="space-y-4">
@@ -952,85 +969,19 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
             <Input
               type="number"
               value={editOffer.newPrice || ''}
-              onChange={(e) => {
-                const val = parseInt(e.target.value) || 0
-                setEditOffer((prev) => {
-                  const autoCalc = prev.autoCalcMinPrice ?? true
-                  const calcMin = autoCalc ? Math.max(1, Math.round(val / storeRatio)) : prev.newMinPrice
-                  return {
-                    ...prev,
-                    newPrice: val,
-                    newMinPrice: calcMin,
-                  }
-                })
-              }}
+              onChange={(e) => setEditOffer((prev) => ({ ...prev, newPrice: Number(e.target.value), error: '' }))}
+              min="1" step="1"
               placeholder="请输入新售价"
             />
           </div>
 
-          <div className="space-y-1.5">
-            <label className="text-xs font-semibold text-foreground">
-              建议零售价 RRP (R)
-            </label>
-            <Input
-              type="number"
-              value={editOffer.newRrp || ''}
-              onChange={(e) =>
-                setEditOffer((prev) => ({ ...prev, newRrp: parseInt(e.target.value) || 0 }))
-              }
-              placeholder="请输入建议零售价"
-            />
-          </div>
+          <p className="text-xs text-muted-foreground">
+            已保存底价：{editOffer.offer?.min_price ? formatCurrency(editOffer.offer.min_price) : '尚未设置'}；
+            封顶价：{editOffer.offer?.max_price ? formatCurrency(editOffer.offer.max_price) : '不限'}。
+            修改售价会保留这些配置；如需调整，请在自动竞价列表中配置。
+          </p>
 
-          <div className="space-y-2 pt-2 border-t border-border">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                <span>防亏保护底价 Min Price (R)</span>
-                <span className="text-[11px] font-normal text-muted-foreground">
-                  (店铺折算倍数: {storeRatio}倍)
-                </span>
-              </label>
-              <label className="flex items-center gap-1.5 text-[11px] text-primary cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={editOffer.autoCalcMinPrice ?? true}
-                  onChange={(e) => {
-                    const checked = e.target.checked
-                    setEditOffer((prev) => ({
-                      ...prev,
-                      autoCalcMinPrice: checked,
-                      newMinPrice: checked && prev.newPrice ? Math.max(1, Math.round(prev.newPrice / storeRatio)) : prev.newMinPrice,
-                    }))
-                  }}
-                  className="rounded border-input text-primary focus:ring-primary h-3.5 w-3.5 cursor-pointer"
-                />
-                <span>随售价自动折算</span>
-              </label>
-            </div>
-
-            <Input
-              type="number"
-              value={editOffer.newMinPrice || ''}
-              onChange={(e) => {
-                const val = parseInt(e.target.value) || 0
-                setEditOffer((prev) => ({ ...prev, newMinPrice: val, autoCalcMinPrice: false }))
-              }}
-              placeholder="防亏底价"
-              className="font-mono text-xs"
-            />
-
-            <div className="text-[11px]">
-              {(editOffer.autoCalcMinPrice ?? true) ? (
-                <span className="text-blue-600 dark:text-blue-400">
-                  💡 联动计算已生效：售价 R {editOffer.newPrice || 0} ÷ {storeRatio}倍 ≈ <strong>R {editOffer.newMinPrice || 0}</strong>
-                </span>
-              ) : (
-                <span className="text-muted-foreground">
-                  ✏️ 当前为自定义底价模式（勾选右上角可恢复按 {storeRatio} 倍自动折算）
-                </span>
-              )}
-            </div>
-          </div>
+          {editOffer.error && <p role="alert" className="text-sm text-destructive">{editOffer.error}</p>}
 
           <div className="flex justify-end gap-2 pt-3 border-t border-border">
             <Button variant="outline" size="sm" onClick={() => setEditOffer({ open: false })}>
@@ -1048,88 +999,20 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
         </div>
       </Dialog>
 
-      {/* Batch Min Price Calculation Modal */}
+      {/* Batch Min Price Modal */}
       <Dialog
         open={batchMinPriceModalOpen}
         onClose={() => setBatchMinPriceModalOpen(false)}
-        title="最低价设置"
-        description="根据商品价格与设置的倍数批量计算最低保护底价（底价 = 原价 ÷ 倍数），防止竞价跌破利润底线。"
+        title="批量设置底价"
+        description="直接填写防亏底价金额，不随售价或参考划线价变化。不同规格成本不同，请优先逐规格配置。"
         maxWidth="md"
       >
         <div className="space-y-4 pt-1">
-          {/* Base Price & Ratio */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-foreground">
-                原价基准来源
-              </label>
-              <select
-                value={batchPriceBase}
-                onChange={(e) => setBatchPriceBase(e.target.value as 'selling_price' | 'rrp')}
-                className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-xs text-foreground shadow-xs focus:outline-none focus:ring-1 focus:ring-ring cursor-pointer"
-              >
-                <option value="rrp">建议零售价 RRP (划线价，默认)</option>
-                <option value="selling_price">当前售价 Selling Price</option>
-              </select>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-foreground">
-                底价折算倍数 (除数)
-              </label>
-              <Input
-                type="number"
-                min="0.1"
-                step="0.1"
-                value={batchRatio || ''}
-                onChange={(e) => setBatchRatio(parseFloat(e.target.value) || 0)}
-                placeholder="例如 2"
-                className="h-9 text-xs font-mono"
-              />
-            </div>
-          </div>
-
-          {/* Quick Ratio Pills */}
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="text-muted-foreground text-[11px]">常用快捷倍数:</span>
-            {[1.2, 1.5, 1.8, 2.0, 2.5, 3.0].map((r) => (
-              <button
-                key={r}
-                type="button"
-                onClick={() => setBatchRatio(r)}
-                className={cn(
-                  "px-2 py-0.5 rounded border text-[11px] font-mono transition cursor-pointer",
-                  batchRatio === r
-                    ? "bg-primary text-primary-foreground border-primary"
-                    : "bg-muted/50 border-border text-foreground hover:bg-muted"
-                )}
-              >
-                {r}倍
-              </button>
-            ))}
-          </div>
-
-          {/* Calculation Formula Preview */}
-          <div className="rounded-lg bg-blue-50/60 dark:bg-blue-950/30 border border-blue-200/60 dark:border-blue-800/40 p-3 text-xs space-y-1.5">
-            <div className="font-semibold text-blue-900 dark:text-blue-300 flex items-center gap-1.5">
-              <span>📐 计算公式：</span>
-              <code className="bg-blue-100 dark:bg-blue-900/60 px-1.5 py-0.5 rounded text-[11px]">
-                最低保护底价 = {batchPriceBase === 'selling_price' ? '当前售价' : '建议零售价'} ÷ {batchRatio > 0 ? batchRatio : '?'}
-              </code>
-            </div>
-            <div className="text-blue-700 dark:text-blue-400 text-[11px] leading-relaxed">
-              {batchRatio > 0 ? (
-                <span>
-                  💡 示例：商品原价为 <strong>R 300</strong>，设置 <strong>{batchRatio} 倍</strong>，则最低保护底价将设置为{' '}
-                  <strong className="text-blue-950 dark:text-blue-200 text-xs">
-                    R {Math.max(1, Math.round(300 / batchRatio))}
-                  </strong>
-                  。自动竞价引擎跟价降低到此价格后将不会再降，守住利润底线。
-                </span>
-              ) : (
-                <span className="text-rose-500 font-medium">⚠️ 请输入大于 0 的有效倍数</span>
-              )}
-            </div>
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold text-foreground">防亏底价 (R)</label>
+            <Input type="number" min="1" step="1" value={batchMinPrice || ''}
+              onChange={(e) => setBatchMinPrice(Number(e.target.value))} placeholder="例如 210" />
+            <p className="text-xs text-muted-foreground">填入列表后，点击“保存已修改的配置”生效。不会修改实际售价或封顶价。</p>
           </div>
 
           {/* Target Scope Selection */}
@@ -1188,7 +1071,7 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={batchRatio <= 0 || targetEmptyCount === 0}
+                disabled={!Number.isSafeInteger(batchMinPrice) || batchMinPrice <= 0 || targetEmptyCount === 0}
                 onClick={() => handleApplyBatchMinPrice('empty_only')}
                 className="gap-1 text-xs"
                 title="只为当前底价未设置(为空或为0)的商品填充底价，保留已有的底价设置"
@@ -1198,12 +1081,12 @@ export const RepricerTab: React.FC<RepricerTabProps> = ({ currentStore, onRefres
               <Button
                 variant="default"
                 size="sm"
-                disabled={batchRatio <= 0 || targetAllCount === 0}
+                disabled={!Number.isSafeInteger(batchMinPrice) || batchMinPrice <= 0 || targetAllCount === 0}
                 onClick={() => handleApplyBatchMinPrice('overwrite_all')}
                 className="gap-1 text-xs"
-                title="无论已有底价是多少，全部按当前倍数重新计算覆盖"
+                title="将所选范围的底价统一改为上面填写的金额"
               >
-                <span>全部强制覆盖 ({targetAllCount}款)</span>
+                <span>统一设置底价 ({targetAllCount}款)</span>
               </Button>
             </div>
           </div>

@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,14 +24,25 @@ const (
 )
 
 type Client struct {
-	mu            sync.RWMutex
-	authorization string
-	proxyURL      string
-	httpClient    *http.Client
+	*clientState
+	ctx context.Context
+}
+
+// Context-scoped clients share credentials, transport and rate limits, but
+// stopping a worker must not cancel unrelated requests from the control panel.
+type clientState struct {
+	mu               sync.RWMutex
+	authorization    string
+	proxyURL         string
+	httpClient       *http.Client
+	logger           func(message, level string)
+	requestTransport RequestTransport
+	publicVariants   map[string]publicVariantSelection
 
 	rateMu      sync.Mutex
 	lastReqTime time.Time
 	minInterval time.Duration
+	cooldowns   map[string]time.Time
 }
 
 func FormatAuth(auth string) string {
@@ -65,11 +78,32 @@ func NewClient(authorization string, proxyURL ...string) *Client {
 	if len(proxyURL) > 0 && strings.TrimSpace(proxyURL[0]) != "" {
 		proxy = strings.TrimSpace(proxyURL[0])
 	}
-	return &Client{
+	return &Client{clientState: &clientState{
 		authorization: FormatAuth(authorization),
 		proxyURL:      proxy,
 		httpClient:    makeHTTPClient(proxy),
 		minInterval:   350 * time.Millisecond, // 默认全局请求间隔不少于 350ms，限制每秒发包量在安全区间
+		cooldowns:     make(map[string]time.Time),
+	}, ctx: context.Background()}
+}
+
+func (c *Client) WithContext(ctx context.Context) *Client {
+	return &Client{clientState: c.clientState, ctx: ctx}
+}
+
+func (c *Client) SetLogger(logger func(message, level string)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.logger = logger
+}
+
+func (c *Client) log(message, level string) {
+	c.mu.RLock()
+	logger := c.logger
+	c.mu.RUnlock()
+	log.Print(message)
+	if logger != nil {
+		logger(message, level)
 	}
 }
 
@@ -103,8 +137,60 @@ func (c *Client) getAuth() string {
 
 // ClientPool 提供按店铺 store_id 缓存与复用 Client 的管理器
 type ClientPool struct {
-	mu      sync.RWMutex
-	clients map[string]*Client
+	mu        sync.RWMutex
+	clients   map[string]*Client
+	logger    func(storeID, message, level string)
+	transport RequestTransport
+}
+
+// RequestTransport preserves the existing retry and rate-limit layer while
+// selecting a persistent, per-store browser session when the user enables it.
+type RequestTransport func(storeID, proxy string, req *http.Request, direct func(*http.Request) (*http.Response, error)) (*http.Response, error)
+
+type VerificationRequiredError struct{ Message string }
+
+func (e *VerificationRequiredError) Error() string { return e.Message }
+func (e *VerificationRequiredError) NoRetry() bool { return true }
+
+func (p *ClientPool) SetRequestTransport(transport RequestTransport) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.transport = transport
+	for id, c := range p.clients {
+		p.setClientTransport(id, c)
+	}
+}
+
+func (p *ClientPool) setClientTransport(id string, c *Client) {
+	transport := p.transport
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if transport == nil {
+		c.requestTransport = nil
+		return
+	}
+	c.requestTransport = func(_ string, proxy string, req *http.Request, direct func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+		return transport(id, proxy, req, direct)
+	}
+}
+
+// SetLogger also covers clients created before the engine was initialized.
+func (p *ClientPool) SetLogger(logger func(storeID, message, level string)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.logger = logger
+	for id, client := range p.clients {
+		p.setClientLogger(id, client)
+	}
+}
+
+func (p *ClientPool) setClientLogger(storeID string, client *Client) {
+	logger := p.logger
+	if logger != nil {
+		client.SetLogger(func(message, level string) { logger(storeID, message, level) })
+	} else {
+		client.SetLogger(nil)
+	}
 }
 
 func NewClientPool() *ClientPool {
@@ -123,6 +209,8 @@ func (p *ClientPool) Set(storeID string, client *Client) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.clients[storeID] = client
+	p.setClientLogger(storeID, client)
+	p.setClientTransport(storeID, client)
 }
 
 func (p *ClientPool) Remove(storeID string) {
@@ -140,6 +228,8 @@ func (p *ClientPool) GetOrCreate(storeID, auth, proxyURL string) *Client {
 		return c
 	}
 	c := NewClient(auth, proxyURL)
+	p.setClientLogger(storeID, c)
+	p.setClientTransport(storeID, c)
 	p.clients[storeID] = c
 	return c
 }
@@ -150,42 +240,102 @@ func (c *Client) setHeaders(req *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", UserAgent)
 	auth := c.getAuth()
-	if auth != "" {
+	if auth != "" && req.URL.Host == "seller-api.takealot.com" {
 		req.Header.Set("authorization", auth)
 	}
 }
 
-// waitRateLimit 确保全局向 Takealot 发起的请求保持安全时间间隔，防止突发流量触发 420
-func (c *Client) waitRateLimit() {
-	c.rateMu.Lock()
-	defer c.rateMu.Unlock()
+// Do not hold the rate mutex while sleeping: every waiting worker must be
+// cancellable, including when the upstream server requests a long cooldown.
+func (c *Client) waitRateLimit(key string) error {
+	for {
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		c.rateMu.Lock()
+		interval := c.minInterval
+		if interval <= 0 {
+			interval = 350 * time.Millisecond
+		}
+		due := c.lastReqTime.Add(interval)
+		if cooldown := c.cooldowns[key]; cooldown.After(due) {
+			due = cooldown
+		}
+		if !time.Now().Before(due) {
+			c.lastReqTime = time.Now()
+			c.rateMu.Unlock()
+			return nil
+		}
+		c.rateMu.Unlock()
+		if err := c.wait(time.Until(due)); err != nil {
+			return err
+		}
+	}
+}
 
-	interval := c.minInterval
-	if interval <= 0 {
-		interval = 350 * time.Millisecond
+func (c *Client) wait(delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-c.ctx.Done():
+		return c.ctx.Err()
+	case <-timer.C:
+		return nil
 	}
-	now := time.Now()
-	elapsed := now.Sub(c.lastReqTime)
-	if elapsed < interval {
-		time.Sleep(interval - elapsed)
+}
+
+type RateLimitError struct {
+	StatusCode int
+	RetryAfter time.Duration
+}
+
+type AccessBlockedError struct {
+	StatusCode int
+	Endpoint   string
+}
+
+func (e *AccessBlockedError) Error() string {
+	return fmt.Sprintf("HTTP %d: Cloudflare 访问验证拦截（%s），请检查网络或店铺代理配置；当前无法判断 Key 是否有效", e.StatusCode, e.Endpoint)
+}
+
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("HTTP %d: 请求频率超限，自动重试后仍受限，请稍后再试", e.StatusCode)
+}
+
+func retryAfterDelay(header string, now time.Time) time.Duration {
+	if seconds, err := strconv.Atoi(header); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
 	}
-	c.lastReqTime = time.Now()
+	if until, err := http.ParseTime(header); err == nil && until.After(now) {
+		return until.Sub(now)
+	}
+	return 0
 }
 
 // doRequest 封装了发包速率控制、请求头注入以及对 HTTP 420 (Rate Limit Exceeded) 的自动退避重试
 func (c *Client) doRequest(method, urlStr string, body []byte) (*http.Response, error) {
 	maxRetries := 3
+	if method != http.MethodGet && method != http.MethodHead {
+		maxRetries = 0
+	}
 	baseDelay := 1500 * time.Millisecond
+	endpoint, err := url.Parse(urlStr)
+	if err != nil {
+		return nil, err
+	}
+	key := endpoint.Host + endpoint.Path
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		c.waitRateLimit()
+		if err := c.waitRateLimit(key); err != nil {
+			return nil, err
+		}
 
 		var bodyReader io.Reader
 		if len(body) > 0 {
 			bodyReader = bytes.NewReader(body)
 		}
 
-		req, err := http.NewRequest(method, urlStr, bodyReader)
+		req, err := http.NewRequestWithContext(c.ctx, method, urlStr, bodyReader)
 		if err != nil {
 			return nil, err
 		}
@@ -193,44 +343,73 @@ func (c *Client) doRequest(method, urlStr string, body []byte) (*http.Response, 
 
 		c.mu.RLock()
 		httpClient := c.httpClient
+		transport, proxy := c.requestTransport, c.proxyURL
 		c.mu.RUnlock()
-		resp, err := httpClient.Do(req)
+		var resp *http.Response
+		if transport != nil {
+			resp, err = transport("", proxy, req, httpClient.Do)
+		} else {
+			resp, err = httpClient.Do(req)
+		}
 		if err != nil {
+			if c.ctx.Err() != nil {
+				return nil, c.ctx.Err()
+			}
+			var terminal interface{ NoRetry() bool }
+			if errors.As(err, &terminal) && terminal.NoRetry() {
+				return nil, err
+			}
+			// A lost write response may already have changed the price. Do not
+			// replay it blindly; the next cycle must read the current price.
+			if method != http.MethodGet && method != http.MethodHead {
+				return nil, fmt.Errorf("写入请求未确认，请回读平台状态后再操作: %w", err)
+			}
 			if attempt < maxRetries {
-				time.Sleep(baseDelay * time.Duration(attempt+1))
+				delay := baseDelay * time.Duration(attempt+1)
+				c.log(fmt.Sprintf("⚠️ [API 网络重试] %s 请求失败，等待 %v 后第 %d 次重试: %v", key, delay, attempt+1, err), "WARN")
+				if err := c.wait(delay); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			return nil, err
 		}
+		if strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") {
+			resp.Body.Close()
+			blocked := &AccessBlockedError{StatusCode: resp.StatusCode, Endpoint: key}
+			c.log(blocked.Error(), "WARN")
+			return nil, blocked
+		}
 
 		// 重点处理 Takealot 官方特有的 HTTP 420 (Rate Limit Exceeded) 或标准 429
 		if resp.StatusCode == 420 || resp.StatusCode == 429 {
-			retryAfterSec := 0
-			if h := resp.Header.Get("Retry-After"); h != "" {
-				if s, err := strconv.Atoi(h); err == nil && s > 0 {
-					retryAfterSec = s
-				}
+			delay := baseDelay * time.Duration(attempt+1)
+			if retryAfter := retryAfterDelay(resp.Header.Get("Retry-After"), time.Now()); retryAfter > delay {
+				delay = retryAfter
 			}
 			resp.Body.Close()
+			c.rateMu.Lock()
+			if due := time.Now().Add(delay); due.After(c.cooldowns[key]) {
+				c.cooldowns[key] = due
+			}
+			c.rateMu.Unlock()
 
 			if attempt < maxRetries {
-				sleepDuration := baseDelay * time.Duration(attempt+1)
-				if retryAfterSec > 0 {
-					sleepDuration = time.Duration(retryAfterSec) * time.Second
-				}
-				log.Printf("⚠️ [API 限流保护] Takealot 触发频率超限 (HTTP %d)，正在休眠 %v 后进行第 %d 次自动重试: %s",
-					resp.StatusCode, sleepDuration, attempt+1, urlStr)
-				time.Sleep(sleepDuration)
+				c.log(fmt.Sprintf("⚠️ [API 限流保护] Takealot HTTP %d，等待 %v 后第 %d 次重试: %s", resp.StatusCode, delay, attempt+1, key), "WARN")
 				continue
 			}
-			return nil, fmt.Errorf("HTTP %d: Rate Limit Exceeded (请求频率超限，系统已自动重试 %d 次仍受限，请稍后刷新)", resp.StatusCode, maxRetries)
+			return nil, &RateLimitError{StatusCode: resp.StatusCode, RetryAfter: delay}
 		}
 
 		// 临时服务端故障 502/503/504 自动重试
 		if resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504 {
 			resp.Body.Close()
 			if attempt < maxRetries {
-				time.Sleep(baseDelay * time.Duration(attempt+1))
+				delay := baseDelay * time.Duration(attempt+1)
+				c.log(fmt.Sprintf("⚠️ [API 服务重试] HTTP %d，等待 %v 后第 %d 次重试: %s", resp.StatusCode, delay, attempt+1, key), "WARN")
+				if err := c.wait(delay); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			return nil, fmt.Errorf("HTTP %d: Takealot 官方服务暂时不可用，请稍后再试", resp.StatusCode)
@@ -256,6 +435,10 @@ func (c *Client) TestConnection() TestResult {
 	// 1. Try official /v2/offers/count
 	countUrl := fmt.Sprintf("%s/v2/offers/count", SellerBaseURL)
 	resp, err := c.doRequest("GET", countUrl, nil)
+	var blocked *AccessBlockedError
+	if errors.As(err, &blocked) {
+		return TestResult{Success: false, Message: blocked.Error()}
+	}
 	if err == nil {
 		defer resp.Body.Close()
 		if resp.StatusCode == 200 {
@@ -276,6 +459,9 @@ func (c *Client) TestConnection() TestResult {
 	url := fmt.Sprintf("%s/v2/offers/detailed?page_number=1&page_size=1&status_ids=1&status_ids=2", SellerBaseURL)
 	respDet, err := c.doRequest("GET", url, nil)
 	if err != nil {
+		if errors.As(err, &blocked) {
+			return TestResult{Success: false, Message: blocked.Error()}
+		}
 		return TestResult{Success: false, Message: fmt.Sprintf("网络连接失败: %v", err)}
 	}
 	defer respDet.Body.Close()
@@ -423,7 +609,10 @@ func (c *Client) GetAllOffers(maxItems int) ([]OfferItem, error) {
 
 	for len(allOffers) < maxItems {
 		res, err := c.GetOffersPage(page, pageSize, "")
-		if err != nil || len(res.Offers) == 0 {
+		if err != nil {
+			return allOffers, fmt.Errorf("获取商品第 %d 页失败: %w", page, err)
+		}
+		if len(res.Offers) == 0 {
 			break
 		}
 		allOffers = append(allOffers, res.Offers...)
@@ -431,7 +620,9 @@ func (c *Client) GetAllOffers(maxItems int) ([]OfferItem, error) {
 			break
 		}
 		page++
-		time.Sleep(300 * time.Millisecond)
+		if err := c.wait(300 * time.Millisecond); err != nil {
+			return allOffers, err
+		}
 	}
 
 	if len(allOffers) > maxItems {
@@ -496,15 +687,29 @@ func (c *Client) GetMPVByTSIN(tsinID string) (*MPVResult, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == 200 {
-		var data struct {
-			Results []MPVResult `json:"results"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&data); err == nil && len(data.Results) > 0 {
-			return &data.Results[0], nil
-		}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("MPV 查询失败: HTTP %d", resp.StatusCode)
 	}
-	return nil, fmt.Errorf("mpv not found")
+	var data struct {
+		Results []MPVResult `json:"results"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return nil, fmt.Errorf("MPV 响应解析失败: %w", err)
+	}
+	var matched *MPVResult
+	for i := range data.Results {
+		if AnyToString(data.Results[i].TSINID) != tsinID {
+			continue
+		}
+		if matched != nil {
+			return nil, fmt.Errorf("TSIN %s 的 MPV 数据身份不唯一", tsinID)
+		}
+		matched = &data.Results[i]
+	}
+	if matched == nil {
+		return nil, fmt.Errorf("未找到精确匹配 TSIN %s 的 MPV 数据", tsinID)
+	}
+	return matched, nil
 }
 
 func (c *Client) GetMPVByPLID(plid string) ([]MPVResult, error) {
@@ -556,11 +761,223 @@ func (c *Client) GetPublicPrice(plid string) int {
 	return 0
 }
 
-func (c *Client) UpdateOfferPrice(offerID string, sellingPrice, rrp int) error {
+// PublicBuyboxItem 表示前台商品详情页买盒 (buybox) 中的单个卖家报价。
+// 买盒展示的报价不保证覆盖所有卖家；summary 只是多变体商品的聚合起价。
+type PublicBuyboxItem struct {
+	Price       float64 `json:"price"`
+	SKU         any     `json:"sku"`
+	SellerID    string  `json:"sponsored_ads_seller_id"`
+	IsSelected  bool    `json:"is_selected"`
+	IsAddToCart bool    `json:"is_add_to_cart_available"`
+	OfferDetail struct {
+		Preference  string `json:"preference"`
+		DisplayText string `json:"display_text"`
+	} `json:"offer_detail"`
+	StockAvailability struct {
+		Status string `json:"status"`
+	} `json:"stock_availability"`
+}
+
+type PublicBuybox struct {
+	TSINID    any                     `json:"tsin"`
+	ItemsType string                  `json:"buybox_items_type"`
+	Items     []PublicBuyboxItem      `json:"items"`
+	Selectors []PublicVariantSelector `json:"-"`
+}
+
+// GetPublicBuybox 拉取前台商品详情页展示的买盒报价。
+// 该接口无需卖家授权，可补充卖家 API 未提供的竞品报价；
+// 卖家 API 的 MPV 只返回最低价 (bestPrice)，当自己就是最低价时无法得知竞品价格。
+func (c *Client) GetPublicBuybox(plid string) (*PublicBuybox, error) {
+	return c.getPublicBuybox(plid, "", "")
+}
+
+// GetPublicBuyboxForVariant 针对多变体商品，按颜色/尺码定位到具体变体后再拉取买盒报价。
+// 只有定位到具体变体，前台接口才会返回逐个卖家的报价（buybox_items_type = multi）。
+func (c *Client) GetPublicBuyboxForVariant(plid, colour, size string) (*PublicBuybox, error) {
+	return c.getPublicBuybox(plid, colour, size)
+}
+
+func (c *Client) getPublicBuybox(plid, colour, size string) (*PublicBuybox, error) {
+	cleanPLID := strings.TrimSpace(strings.ReplaceAll(strings.ToUpper(plid), "PLID", ""))
+	if cleanPLID == "" {
+		return nil, fmt.Errorf("empty plid")
+	}
+	endpoint := fmt.Sprintf("%s/rest/v-1-16-0/product-details/PLID%s?platform=desktop", PublicBaseURL, cleanPLID)
+	if colour != "" {
+		endpoint += "&colour_variant=" + url.QueryEscape(colour)
+	}
+	if size != "" {
+		endpoint += "&size=" + url.QueryEscape(size)
+	}
+
+	resp, err := c.doRequest("GET", endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("HTTP 403: 前台报价访问被拒绝（可能为 Cloudflare 验证或访问限制）")
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var data struct {
+		Buybox   PublicBuybox `json:"buybox"`
+		Variants struct {
+			Selectors []PublicVariantSelector `json:"selectors"`
+		} `json:"variants"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("前台报价响应不是有效 JSON（可能返回了验证页面）: %w", err)
+		}
+		return nil, fmt.Errorf("前台报价字段格式无法解析: %w", err)
+	}
+	data.Buybox.Selectors = data.Variants.Selectors
+	return &data.Buybox, nil
+}
+
+// MPVVariant 是卖家目录接口返回的变体信息，用于把 TSIN 映射到前台的颜色/尺码参数。
+type MPVVariant struct {
+	TSINID          any     `json:"tsinId"`
+	GTIN            string  `json:"gtin"`
+	Title           string  `json:"title"`
+	Size            string  `json:"size"`
+	BasicColors     string  `json:"basicColors"`
+	ColorName       string  `json:"colorName"`
+	HasOffer        any     `json:"hasOffer"`
+	CompetingOffers any     `json:"competingOffers"`
+	BestPrice       float64 `json:"bestPrice"`
+}
+
+type CatalogueMPVProduct struct {
+	ProductlineID any          `json:"productlineId"`
+	Title         string       `json:"title"`
+	Variants      []MPVVariant `json:"variants"`
+}
+
+// GetCatalogueMPVByPLID 获取商品线下的全部变体（含颜色、尺码）。
+// 用于把当前处理的 TSIN 定位到前台对应的颜色/尺码变体。
+func (c *Client) GetCatalogueMPVByPLID(plid string) ([]CatalogueMPVProduct, error) {
+	cleanPLID := strings.TrimSpace(strings.ReplaceAll(strings.ToUpper(plid), "PLID", ""))
+	if cleanPLID == "" {
+		return nil, fmt.Errorf("empty plid")
+	}
+	url := fmt.Sprintf("%s/1/catalogue/mpv/PLID%s", SellerBaseURL, cleanPLID)
+
+	resp, err := c.doRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var data []CatalogueMPVProduct
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// FindVariant 在商品线变体列表中按 TSIN 查找变体。
+func FindVariant(products []CatalogueMPVProduct, tsinID string) (MPVVariant, bool) {
+	if tsinID == "" {
+		return MPVVariant{}, false
+	}
+	for _, p := range products {
+		for _, v := range p.Variants {
+			if AnyToString(v.TSINID) == tsinID {
+				return v, true
+			}
+		}
+	}
+	return MPVVariant{}, false
+}
+
+// HasOwnOffer 判断报价列表中是否存在我方报价（按平台 SKU，其次按售价）。
+func (b *PublicBuybox) HasOwnOffer(ownSKU string, ownPrice int) bool {
+	if !b.HasOfferPrices() {
+		return false
+	}
+	for _, item := range b.Items {
+		if ownSKU != "" && AnyToString(item.SKU) == ownSKU {
+			return true
+		}
+	}
+	if ownPrice <= 0 {
+		return false
+	}
+	for _, item := range b.Items {
+		if int(item.Price) == ownPrice {
+			return true
+		}
+	}
+	return false
+}
+
+// CompetitorLowestPrice 返回除自身报价之外的最低竞品价格，0 表示无法确定竞品价格。
+// 优先按平台 SKU 精确剔除自身报价；只有当列表里找不到自己的 SKU 时，
+// 才退化为按当前售价剔除，避免把同价竞品误当成自己而漏掉真正的竞争对手。
+func (b *PublicBuybox) CompetitorLowestPrice(ownSKU string, ownPrice int) int {
+	if !b.HasOfferPrices() {
+		return 0
+	}
+
+	ownBySKU := false
+	if ownSKU != "" {
+		for _, item := range b.Items {
+			if AnyToString(item.SKU) == ownSKU {
+				ownBySKU = true
+				break
+			}
+		}
+	}
+
+	lowest := 0
+	for _, item := range b.Items {
+		price := int(item.Price)
+		if price <= 0 {
+			continue
+		}
+		if ownBySKU {
+			if AnyToString(item.SKU) == ownSKU {
+				continue // 自己的报价
+			}
+		} else if ownPrice > 0 && price == ownPrice {
+			continue // 无法用 SKU 区分时，按价格剔除自身报价
+		}
+		if lowest == 0 || price < lowest {
+			lowest = price
+		}
+	}
+	return lowest
+}
+
+// IsSolo 判断前台买盒是否只有一个报价，且该报价确实属于自己。
+// 只有在这种情况下才能确认"独家在售"，从而安全地回调提价。
+func (b *PublicBuybox) IsSolo(ownSKU string, ownPrice int) bool {
+	if !b.HasOfferPrices() || b.ItemsType != "single" || len(b.Items) != 1 {
+		return false
+	}
+	item := b.Items[0]
+	if ownSKU != "" && AnyToString(item.SKU) == ownSKU {
+		return true
+	}
+	return ownPrice > 0 && int(item.Price) == ownPrice
+}
+
+// UpdateOfferPrice changes only the selling price. Omit RRP to preserve the platform value.
+func (c *Client) UpdateOfferPrice(offerID string, sellingPrice int) error {
 	url := fmt.Sprintf("%s/v2/offers/offer/%s", SellerBaseURL, offerID)
 	payload := map[string]int{
 		"selling_price": sellingPrice,
-		"rrp":           rrp,
 	}
 	body, _ := json.Marshal(payload)
 
@@ -577,11 +994,10 @@ func (c *Client) UpdateOfferPrice(offerID string, sellingPrice, rrp int) error {
 	return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBytes))
 }
 
-func (c *Client) CreateOffer(gtin string, sellingPrice, rrp, leadtimeDays int) error {
+func (c *Client) CreateOffer(gtin string, sellingPrice, leadtimeDays int) error {
 	url := fmt.Sprintf("%s/v2/offers/offer/%s", SellerBaseURL, gtin)
 	payload := map[string]int{
 		"selling_price": sellingPrice,
-		"rrp":           rrp,
 		"leadtime_days": leadtimeDays,
 	}
 	body, _ := json.Marshal(payload)
@@ -609,6 +1025,14 @@ type WarehouseStockDetail struct {
 	QuantityAvailable int `json:"quantity_available"`
 }
 
+type LeadtimeStockDetail struct {
+	MerchantWarehouse struct {
+		WarehouseID int    `json:"warehouse_id"`
+		Name        string `json:"name"`
+	} `json:"merchant_warehouse"`
+	QuantityAvailable int `json:"quantity_available"`
+}
+
 type OfficialOfferItem struct {
 	OfferID               int64                  `json:"offer_id"`
 	TSINID                int64                  `json:"tsin_id"`
@@ -618,6 +1042,8 @@ type OfficialOfferItem struct {
 	SellingPrice          float64                `json:"selling_price"`
 	RRP                   float64                `json:"rrp"`
 	LeadtimeDays          int                    `json:"leadtime_days"`
+	LeadtimeStock         []LeadtimeStockDetail  `json:"leadtime_stock"`
+	LeadtimeStockTotal    int                    `json:"leadtime_stock_total"`
 	Status                string                 `json:"status"`
 	Title                 string                 `json:"title"`
 	OfferURL              string                 `json:"offer_url"`
@@ -638,6 +1064,30 @@ type OfficialOffersResponse struct {
 	PageNumber   int                 `json:"page_number"`
 	TotalResults int                 `json:"total_results"`
 	Offers       []OfficialOfferItem `json:"offers"`
+}
+
+// Takealot returns catalogue_quality_score as either a number or a string
+// (including an unavailable marker). A display-only score must not prevent
+// loading otherwise valid offers or their real seller Offer IDs.
+func (o *OfficialOfferItem) UnmarshalJSON(data []byte) error {
+	type offer OfficialOfferItem
+	var value struct {
+		*offer
+		Score any `json:"catalogue_quality_score"`
+	}
+	value.offer = (*offer)(o)
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	o.CatalogueQualityScore = AnyToInt(value.Score)
+	leadtimeTotal := 0
+	for _, entry := range o.LeadtimeStock {
+		if entry.QuantityAvailable > 0 {
+			leadtimeTotal += entry.QuantityAvailable
+		}
+	}
+	o.LeadtimeStockTotal = leadtimeTotal
+	return nil
 }
 
 func (c *Client) GetOfficialOffers(page, pageSize int, filter string) (*OfficialOffersResponse, error) {
@@ -672,6 +1122,56 @@ func (c *Client) GetOfficialOffers(page, pageSize int, filter string) (*Official
 		result.Offers[i].ImageLargeURL = GetLargeImageURL(result.Offers[i].ImageURL)
 	}
 	return &result, nil
+}
+
+// GetAllOfficialOffers fetches all pages from GET /v2/offers (100 items/page) so
+// callers can filter and bulk-select across the full catalog (e.g. zero leadtime stock).
+func (c *Client) GetAllOfficialOffers(maxItems int) (*OfficialOffersResponse, error) {
+	if maxItems <= 0 {
+		maxItems = 10000
+	}
+	const pageSize = 100
+	allOffers := make([]OfficialOfferItem, 0, pageSize)
+	seen := make(map[int64]struct{})
+	totalResults := 0
+
+	for page := 1; len(allOffers) < maxItems; page++ {
+		res, err := c.GetOfficialOffers(page, pageSize, "")
+		if err != nil {
+			return nil, fmt.Errorf("获取官方商品第 %d 页失败: %w", page, err)
+		}
+		if res.TotalResults > totalResults {
+			totalResults = res.TotalResults
+		}
+		if len(res.Offers) == 0 {
+			break
+		}
+		for _, item := range res.Offers {
+			if item.OfferID > 0 {
+				if _, exists := seen[item.OfferID]; exists {
+					continue
+				}
+				seen[item.OfferID] = struct{}{}
+			}
+			allOffers = append(allOffers, item)
+			if len(allOffers) >= maxItems {
+				break
+			}
+		}
+		if len(res.Offers) < pageSize || (totalResults > 0 && page*pageSize >= totalResults) {
+			break
+		}
+	}
+
+	if totalResults < len(allOffers) {
+		totalResults = len(allOffers)
+	}
+	return &OfficialOffersResponse{
+		PageSize:     len(allOffers),
+		PageNumber:   1,
+		TotalResults: totalResults,
+		Offers:       allOffers,
+	}, nil
 }
 
 func (c *Client) GetOfficialOffersCount() (int, error) {

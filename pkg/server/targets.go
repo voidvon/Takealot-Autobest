@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"takealot/pkg/config"
 	"takealot/pkg/db"
@@ -55,6 +56,14 @@ func (s *Server) saveTargets(w http.ResponseWriter, groups map[string]map[string
 	if s.db == nil {
 		jsonResponse(w, http.StatusServiceUnavailable, map[string]string{"error": "店铺数据库不可用"})
 		return
+	}
+	for _, targets := range groups {
+		for key, target := range targets {
+			if strings.TrimSpace(key) == "" || target.MinPrice < 0 || target.MaxPrice < 0 || (target.Selected && target.MinPrice <= 0) || (target.MaxPrice > 0 && target.MaxPrice < target.MinPrice) {
+				jsonResponse(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("商品 %s 的价格保护范围无效，勾选监控前必须设置大于 0 的底价，封顶价不能低于底价", key)})
+				return
+			}
+		}
 	}
 	if err := s.db.SaveBatchTargets(groups); err != nil {
 		storeError(w, err)

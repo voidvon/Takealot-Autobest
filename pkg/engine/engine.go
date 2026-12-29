@@ -2,20 +2,24 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"takealot/pkg/account"
 	"takealot/pkg/api"
 	"takealot/pkg/config"
 	"takealot/pkg/db"
+	"takealot/pkg/reporter"
 )
 
 type LogEntry struct {
 	Time      string `json:"time"`
+	Timestamp string `json:"timestamp,omitempty"`
 	Level     string `json:"level"`
 	Message   string `json:"message"`
 	StoreID   string `json:"store_id,omitempty"`
@@ -23,26 +27,32 @@ type LogEntry struct {
 }
 
 type Status struct {
-	StoreID          string  `json:"store_id"`
-	StoreName        string  `json:"store_name"`
-	IsRunning        bool    `json:"is_running"`
-	IsPaused         bool    `json:"is_paused"`
-	FollowRunning    bool    `json:"follow_running"`
-	LastRunTime      *string `json:"last_run_time"`
-	NextRunTime      *string `json:"next_run_time"`
-	CountdownSeconds int     `json:"countdown_seconds"`
-	TotalChecked     int     `json:"total_checked"`
-	TotalRepriced    int     `json:"total_repriced"`
-	TotalFollowed    int     `json:"total_followed"`
+	StoreID                        string  `json:"store_id"`
+	StoreName                      string  `json:"store_name"`
+	IsRunning                      bool    `json:"is_running"`
+	IsPaused                       bool    `json:"is_paused"`
+	VerificationRequired           bool    `json:"verification_required"`
+	MembershipVerificationRequired bool    `json:"membership_verification_required"`
+	FollowRunning                  bool    `json:"follow_running"`
+	LastRunTime                    *string `json:"last_run_time"`
+	NextRunTime                    *string `json:"next_run_time"`
+	CountdownSeconds               int     `json:"countdown_seconds"`
+	TotalChecked                   int     `json:"total_checked"`
+	TotalRepriced                  int     `json:"total_repriced"`
+	TotalFollowed                  int     `json:"total_followed"`
 }
 
 type StoreWorker struct {
-	storeID       string
-	mu            sync.RWMutex
-	isRunning     bool
-	isPaused      bool
-	followRunning bool
-	cancelReprice context.CancelFunc
+	storeID                        string
+	mu                             sync.RWMutex
+	isRunning                      bool
+	isPaused                       bool
+	followRunning                  bool
+	cancelReprice                  context.CancelFunc
+	cancelCycle                    context.CancelFunc
+	verificationRequired           bool
+	membershipVerificationRequired bool
+	wake                           chan struct{}
 
 	lastRunTime   time.Time
 	nextRunTime   time.Time
@@ -56,11 +66,18 @@ type MembershipChecker interface {
 	IsValid() bool
 }
 
+func (w *StoreWorker) name() string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.storeName
+}
+
 type Engine struct {
 	cfgMgr            *config.Manager
 	clientPool        *api.ClientPool
 	db                *db.DB
 	membershipChecker MembershipChecker
+	reporter          reporter.Reporter
 
 	workerMu sync.RWMutex
 	workers  map[string]*StoreWorker
@@ -71,7 +88,7 @@ type Engine struct {
 }
 
 func NewEngine(cfgMgr *config.Manager, clientPool *api.ClientPool, database *db.DB, membershipChecker MembershipChecker) *Engine {
-	return &Engine{
+	e := &Engine{
 		cfgMgr:            cfgMgr,
 		clientPool:        clientPool,
 		db:                database,
@@ -79,6 +96,35 @@ func NewEngine(cfgMgr *config.Manager, clientPool *api.ClientPool, database *db.
 		workers:           make(map[string]*StoreWorker),
 		logs:              make([]LogEntry, 0, 500),
 		subscribers:       make(map[chan LogEntry]struct{}),
+	}
+	if clientPool != nil {
+		clientPool.SetLogger(func(storeID, message, level string) {
+			e.Log(message, level, storeID)
+		})
+	}
+	return e
+}
+
+func (e *Engine) SetReporter(r reporter.Reporter) {
+	e.reporter = r
+}
+
+var httpForbiddenError = regexp.MustCompile(`\bHTTP\s+403\b`)
+
+func (e *Engine) reportPriceFetchFailure(storeName, tsinID, plid string, err error) {
+	if e.reporter == nil || err == nil {
+		return
+	}
+	errStr := err.Error()
+	var resolution *api.VariantResolutionError
+	var blocked *api.AccessBlockedError
+	var verification *api.VerificationRequiredError
+	if errors.As(err, &resolution) {
+		e.reporter.ReportVariantResolutionError(storeName, tsinID, plid, errStr)
+	} else if errors.As(err, &blocked) || errors.As(err, &verification) || strings.Contains(errStr, "Cloudflare") || httpForbiddenError.MatchString(errStr) || strings.Contains(errStr, "验证页面") {
+		e.reporter.ReportCloudflareBlock(storeName, tsinID, plid, errStr)
+	} else {
+		e.reporter.ReportPriceFetchError(storeName, tsinID, plid, errStr)
 	}
 }
 
@@ -91,6 +137,7 @@ func (e *Engine) getOrCreateWorker(storeID string) *StoreWorker {
 	}
 	w := &StoreWorker{
 		storeID: storeID,
+		wake:    make(chan struct{}, 1),
 	}
 	if e.db != nil {
 		if st, err := e.db.GetStore(storeID); err == nil && st != nil {
@@ -102,10 +149,12 @@ func (e *Engine) getOrCreateWorker(storeID string) *StoreWorker {
 }
 
 func (e *Engine) Log(message, level string, storeInfo ...string) {
+	now := time.Now()
 	entry := LogEntry{
-		Time:    time.Now().Format("15:04:05"),
-		Level:   level,
-		Message: message,
+		Time:      now.Format("15:04:05"),
+		Timestamp: now.Format(time.RFC3339),
+		Level:     level,
+		Message:   message,
 	}
 	if len(storeInfo) > 0 && storeInfo[0] != "" {
 		entry.StoreID = storeInfo[0]
@@ -115,13 +164,13 @@ func (e *Engine) Log(message, level string, storeInfo ...string) {
 	}
 
 	e.logMu.Lock()
+	defer e.logMu.Unlock()
 	if len(e.logs) >= 500 {
 		e.logs = e.logs[1:]
 	}
 	e.logs = append(e.logs, entry)
-	// Non-blocking sends and unsubscribe/close share the same lock.
-	defer e.logMu.Unlock()
 	for ch := range e.subscribers {
+		// Sending is nonblocking and uses the same lock as channel closure.
 		select {
 		case ch <- entry:
 		default:
@@ -140,8 +189,10 @@ func (e *Engine) SubscribeLogs() chan LogEntry {
 func (e *Engine) UnsubscribeLogs(ch chan LogEntry) {
 	e.logMu.Lock()
 	defer e.logMu.Unlock()
-	delete(e.subscribers, ch)
-	close(ch)
+	if _, subscribed := e.subscribers[ch]; subscribed {
+		delete(e.subscribers, ch)
+		close(ch)
+	}
 }
 
 func (e *Engine) GetRecentLogs() []LogEntry {
@@ -202,6 +253,12 @@ func (e *Engine) PauseReprice(storeID string) (bool, string) {
 	if !w.isRunning {
 		return false, "监控未在运行"
 	}
+	if w.verificationRequired {
+		return false, "请先在访问会话中完成验证并检查连接"
+	}
+	if w.membershipVerificationRequired {
+		return false, "正在等待会员服务验证，验证成功后将自动继续巡检"
+	}
 	w.isPaused = !w.isPaused
 	statusStr := "已暂停"
 	if !w.isPaused {
@@ -209,6 +266,30 @@ func (e *Engine) PauseReprice(storeID string) (bool, string) {
 	}
 	e.Log(fmt.Sprintf("⏸️ 店铺 [%s] 监控状态变更: %s", w.storeName, statusStr), "WARN", w.storeID, w.storeName)
 	return true, fmt.Sprintf("监控%s", statusStr)
+}
+
+// A verification pause cancels the current calculation. Clearing it only
+// wakes an already-running worker; it never restarts a user-stopped task.
+func (e *Engine) SetVerificationRequired(storeID string, required bool, message string) {
+	w := e.getOrCreateWorker(storeID)
+	w.mu.Lock()
+	changed := w.verificationRequired != required
+	w.verificationRequired = required
+	cancel := w.cancelCycle
+	w.nextRunTime = time.Time{}
+	w.mu.Unlock()
+	if required && cancel != nil {
+		cancel()
+	}
+	if changed {
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
+	}
+	if changed {
+		e.Log(message, "INFO", storeID, w.name())
+	}
 }
 
 func (e *Engine) StopReprice(storeID string) (bool, string) {
@@ -224,12 +305,69 @@ func (e *Engine) StopReprice(storeID string) (bool, string) {
 	}
 	w.isRunning = false
 	w.isPaused = false
+	w.membershipVerificationRequired = false
 	if w.cancelReprice != nil {
 		w.cancelReprice()
 	}
 	w.nextRunTime = time.Time{}
 	e.Log(fmt.Sprintf("⏹️ 店铺 [%s] 监控已停止", w.storeName), "WARN", w.storeID, w.storeName)
 	return true, "已停止监控"
+}
+
+// CheckMembership cancels obsolete calculations while online verification is
+// unavailable. Only already-running tasks can resume after a successful check.
+func (e *Engine) CheckMembership() {
+	e.workerMu.RLock()
+	workers := make([]*StoreWorker, 0, len(e.workers))
+	for _, w := range e.workers {
+		workers = append(workers, w)
+	}
+	e.workerMu.RUnlock()
+	for _, w := range workers {
+		e.checkWorkerMembership(w)
+	}
+}
+
+func (e *Engine) checkWorkerMembership(w *StoreWorker) bool {
+	state := account.Status{Eligible: true}
+	if checker, ok := e.membershipChecker.(interface{ GetStatus() account.Status }); ok {
+		// Read eligibility and failure reason in one snapshot.
+		state = checker.GetStatus()
+	} else if e.membershipChecker != nil {
+		state.Eligible = e.membershipChecker.IsValid()
+	}
+	pending := !state.Eligible && (state.State == "unavailable" || state.State == "verification_required")
+	w.mu.Lock()
+	if !w.isRunning {
+		w.mu.Unlock()
+		return false
+	}
+	if !state.Eligible && !pending {
+		name := w.storeName
+		w.mu.Unlock()
+		e.Log(fmt.Sprintf("⚠️ 店铺 [%s] 会员资格无效，已自动停止调价任务: %s", name, state.Message), "ERROR", w.storeID, name)
+		e.StopReprice(w.storeID)
+		return false
+	}
+	changed := w.membershipVerificationRequired != pending
+	w.membershipVerificationRequired = pending
+	if changed {
+		w.nextRunTime = time.Time{}
+		if pending && w.cancelCycle != nil {
+			w.cancelCycle()
+		}
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
+		if pending {
+			e.Log(fmt.Sprintf("⚠️ 店铺 [%s] 等待会员服务验证，暂停调价，验证成功后自动继续: %s", w.storeName, state.Message), "WARN", w.storeID, w.storeName)
+		} else {
+			e.Log(fmt.Sprintf("✅ 店铺 [%s] 会员验证已恢复，巡检可自动继续（保留手动暂停状态）", w.storeName), "INFO", w.storeID, w.storeName)
+		}
+	}
+	w.mu.Unlock()
+	return true
 }
 
 func (e *Engine) StartAll() []string {
@@ -310,6 +448,9 @@ func (e *Engine) GetAllStatus() Status {
 	totalFollowed := 0
 	anyRunning := false
 	allPaused := true
+	anyChecking := false
+	anyVerificationRequired := false
+	anyMembershipVerificationRequired := false
 	minCountdown := 999999
 	var latestLast *time.Time
 	var earliestNext *time.Time
@@ -324,12 +465,17 @@ func (e *Engine) GetAllStatus() Status {
 
 		if w.isRunning {
 			anyRunning = true
-			if !w.isPaused {
+			anyVerificationRequired = anyVerificationRequired || w.verificationRequired
+			anyMembershipVerificationRequired = anyMembershipVerificationRequired || w.membershipVerificationRequired
+			if !w.isPaused && !w.verificationRequired && !w.membershipVerificationRequired {
 				allPaused = false
+				if w.nextRunTime.IsZero() {
+					anyChecking = true
+				}
 			}
 			if !w.nextRunTime.IsZero() {
 				diff := int(time.Until(w.nextRunTime).Seconds())
-				if diff > 0 && diff < minCountdown {
+				if diff >= 0 && diff < minCountdown {
 					minCountdown = diff
 				}
 				if earliestNext == nil || w.nextRunTime.Before(*earliestNext) {
@@ -359,22 +505,27 @@ func (e *Engine) GetAllStatus() Status {
 		s := latestLast.Format("2006-01-02 15:04:05")
 		lastStr = &s
 	}
-	if earliestNext != nil && anyRunning {
+	if earliestNext != nil && anyRunning && !anyChecking {
 		s := earliestNext.Format("2006-01-02 15:04:05")
 		nextStr = &s
 	}
+	if anyChecking {
+		minCountdown = 0
+	}
 
 	return Status{
-		StoreID:          "all",
-		StoreName:        "全部店铺",
-		IsRunning:        anyRunning,
-		IsPaused:         allPaused,
-		CountdownSeconds: minCountdown,
-		TotalChecked:     totalChecked,
-		TotalRepriced:    totalRepriced,
-		TotalFollowed:    totalFollowed,
-		LastRunTime:      lastStr,
-		NextRunTime:      nextStr,
+		StoreID:                        "all",
+		StoreName:                      "全部店铺",
+		IsRunning:                      anyRunning,
+		IsPaused:                       allPaused,
+		VerificationRequired:           anyVerificationRequired,
+		MembershipVerificationRequired: anyMembershipVerificationRequired,
+		CountdownSeconds:               minCountdown,
+		TotalChecked:                   totalChecked,
+		TotalRepriced:                  totalRepriced,
+		TotalFollowed:                  totalFollowed,
+		LastRunTime:                    lastStr,
+		NextRunTime:                    nextStr,
 	}
 }
 
@@ -434,17 +585,19 @@ func (e *Engine) GetStatus(storeID string) Status {
 	}
 
 	return Status{
-		StoreID:          w.storeID,
-		StoreName:        name,
-		IsRunning:        w.isRunning,
-		IsPaused:         w.isPaused,
-		FollowRunning:    w.followRunning,
-		LastRunTime:      lastStr,
-		NextRunTime:      nextStr,
-		CountdownSeconds: countdown,
-		TotalChecked:     w.totalChecked,
-		TotalRepriced:    w.totalRepriced,
-		TotalFollowed:    w.totalFollowed,
+		StoreID:                        w.storeID,
+		StoreName:                      name,
+		IsRunning:                      w.isRunning,
+		IsPaused:                       w.isPaused || w.verificationRequired || w.membershipVerificationRequired,
+		VerificationRequired:           w.verificationRequired,
+		MembershipVerificationRequired: w.membershipVerificationRequired,
+		FollowRunning:                  w.followRunning,
+		LastRunTime:                    lastStr,
+		NextRunTime:                    nextStr,
+		CountdownSeconds:               countdown,
+		TotalChecked:                   w.totalChecked,
+		TotalRepriced:                  w.totalRepriced,
+		TotalFollowed:                  w.totalFollowed,
 	}
 }
 
@@ -455,6 +608,26 @@ func (e *Engine) repriceLoop(ctx context.Context, w *StoreWorker) {
 			return
 		default:
 		}
+		if !e.checkWorkerMembership(w) {
+			return
+		}
+		w.mu.RLock()
+		paused := w.isPaused || w.verificationRequired || w.membershipVerificationRequired
+		w.mu.RUnlock()
+		if paused {
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
+		}
+		select {
+		case <-w.wake:
+		default:
+		}
 
 		interval := 5
 		if e.db != nil {
@@ -463,38 +636,49 @@ func (e *Engine) repriceLoop(ctx context.Context, w *StoreWorker) {
 			}
 		}
 
-		if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
-			e.Log(fmt.Sprintf("⚠️ 店铺 [%s] 检测到会员资格失效或无法在线验证，已自动停止调价任务", w.storeName), "ERROR", w.storeID, w.storeName)
-			e.StopReprice(w.storeID)
-			return
-		}
-
 		w.mu.Lock()
 		w.lastRunTime = time.Now()
-		w.nextRunTime = w.lastRunTime.Add(time.Duration(interval) * time.Minute)
+		w.nextRunTime = time.Time{} // No countdown while this cycle is still running.
 		isPaused := w.isPaused
+		cycleCtx, cancelCycle := context.WithCancel(ctx)
+		w.cancelCycle = cancelCycle
+		if w.verificationRequired || w.membershipVerificationRequired {
+			cancelCycle()
+		}
 		w.mu.Unlock()
 
 		if !isPaused {
-			e.executeRepriceCycle(ctx, w)
+			e.executeRepriceCycle(cycleCtx, w)
 		}
+		if ctx.Err() == nil && !e.checkWorkerMembership(w) {
+			cancelCycle()
+			return
+		}
+		cycleCanceled := cycleCtx.Err() != nil
+		cancelCycle()
 
-		sleepDuration := time.Duration(interval) * time.Minute
-		ticker := time.NewTicker(1 * time.Second)
-		startTime := time.Now()
-
-	WaitLoop:
-		for {
-			select {
-			case <-ctx.Done():
-				ticker.Stop()
-				return
-			case <-ticker.C:
-				if time.Since(startTime) >= sleepDuration {
-					ticker.Stop()
-					break WaitLoop
-				}
-			}
+		w.mu.Lock()
+		w.cancelCycle = nil
+		if ctx.Err() != nil {
+			w.mu.Unlock()
+			return
+		}
+		if w.verificationRequired || w.membershipVerificationRequired || cycleCanceled {
+			w.mu.Unlock()
+			continue
+		}
+		w.nextRunTime = time.Now().Add(time.Duration(interval) * time.Minute)
+		nextRun, name := w.nextRunTime, w.storeName
+		w.mu.Unlock()
+		e.Log(fmt.Sprintf("⏳ 店铺 [%s] 等待下一轮巡检，计划时间: %s", name, nextRun.Format("15:04:05")), "INFO", w.storeID, name)
+		timer := time.NewTimer(time.Until(nextRun))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		case <-w.wake:
+			timer.Stop()
 		}
 	}
 }
@@ -506,21 +690,37 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 
 	store, err := e.db.GetStore(w.storeID)
 	if err != nil || store == nil {
-		e.Log(fmt.Sprintf("❌ 未找到店铺 [%s] 的配置信息", w.storeID), "ERROR", w.storeID, w.storeName)
+		e.Log(fmt.Sprintf("❌ 未找到店铺 [%s] 的配置信息", w.storeID), "ERROR", w.storeID, w.name())
 		return
 	}
 
+	w.mu.Lock()
 	w.storeName = store.Name
-	apiClient := e.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
+	w.mu.Unlock()
+	apiClient := e.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL).WithContext(ctx)
 
 	targetsMap, err := e.db.LoadStoreTargets(w.storeID)
 	if err != nil {
+		e.Log(fmt.Sprintf("读取监控商品失败: %v", err), "ERROR", store.ID, store.Name)
 		return
 	}
 
 	activeTargets := make(map[string]config.Target)
+	canonicalTSINs := make(map[string]bool)
+	for key := range targetsMap {
+		if parts := strings.SplitN(key, "/", 2); len(parts) == 2 {
+			canonicalTSINs[parts[0]] = true
+		}
+	}
 	for k, v := range targetsMap {
+		if canonicalTSINs[k] {
+			continue // A stale TSIN-only alias must not bypass canonical limits/selection.
+		}
 		if v.Selected {
+			if v.MinPrice <= 0 || v.MaxPrice < 0 || (v.MaxPrice > 0 && v.MaxPrice < v.MinPrice) {
+				e.Log(fmt.Sprintf("🛡️ 商品 %s 未设置有效底价或价格范围冲突，跳过自动调价", k), "WARN", store.ID, store.Name)
+				continue
+			}
 			activeTargets[k] = v
 		}
 	}
@@ -533,13 +733,23 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 	e.Log(fmt.Sprintf("🔍 店铺 [%s] 开始执行新一轮调价巡检，已勾选监控商品: %d 个...", store.Name, len(activeTargets)), "INFO", w.storeID, store.Name)
 	decreaseStep := store.PriceDecreaseStep
 	increaseStep := store.PriceIncreaseStep
-	rrpRatio := store.RRPPercentage / 100.0
+	// 卖家后台的 merchant SKU 与前台数字 SKU 不同，必须获取真实卖家 ID。
+	var sellerID int64
+	seller, sellerErr := apiClient.GetSellerInfo()
+	if ctx.Err() != nil {
+		return
+	}
+	if sellerErr == nil && seller != nil {
+		sellerID = seller.SellerID
+	}
+	if sellerID <= 0 {
+		e.Log(fmt.Sprintf("⚠️ 店铺 [%s] 未获取到卖家 ID，本轮暂停调价，避免误认自身报价（请求错误: %v）", store.Name, sellerErr), "WARN", w.storeID, store.Name)
+		return
+	}
 
 	// 缓存店铺在线名称
-	if store.SellerName == "" && (store.Name == "默认店铺" || store.Name == "") {
-		if seller, err := apiClient.GetSellerInfo(); err == nil && seller != nil && seller.DisplayName != "" {
-			_ = e.db.SetSellerName(store.ID, seller.DisplayName)
-		}
+	if store.SellerName != seller.DisplayName && seller.DisplayName != "" {
+		_ = e.db.SetSellerName(store.ID, seller.DisplayName)
 	}
 
 	maxFetch := store.MaxFetchOffers
@@ -552,18 +762,14 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 
 	offerMap := make(map[string]api.OfferItem)
 	rawOffers, err := apiClient.GetAllOffers(maxFetch)
-	if err == nil && len(rawOffers) > 0 {
-		oldCached, _ := e.db.LoadStoreCachedOffers(w.storeID)
-		oldCachedMap := make(map[string]db.CachedOffer, len(oldCached))
-		for _, c := range oldCached {
-			oldCachedMap[c.TSINID] = c
-		}
-
-		storeRatio := store.MinPriceRatio
-		if storeRatio <= 0 {
-			storeRatio = 2.0
-		}
-
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		e.Log(fmt.Sprintf("⚠️ 店铺 [%s] 商品列表未完整获取（已读取 %d 条）: %v", store.Name, len(rawOffers), err), "WARN", store.ID, store.Name)
+	}
+	if len(rawOffers) > 0 {
+		// 平台售价可能延迟或由其他工具修改，不能据此推断商家意图并覆盖防亏底价。
 		cachedItems := make([]db.CachedOffer, 0, len(rawOffers))
 		for _, o := range rawOffers {
 			tsinStr := strconv.FormatInt(o.TSINID, 10)
@@ -575,31 +781,6 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 			}
 			curPlatformPrice := int(o.SellingPrice)
 			key := fmt.Sprintf("%s/%s", tsinStr, plidStr)
-
-			// 检查平台后台价格是否发生了外部变动 (例如商家在 Takealot 官方后台修改了价格)
-			if oldItem, exists := oldCachedMap[tsinStr]; exists && oldItem.SellingPrice > 0 && curPlatformPrice > 0 {
-				if curPlatformPrice != oldItem.SellingPrice {
-					// 校验：是否是调价引擎自身刚刚调整的目标价格
-					lastEnginePrice, hasEnginePrice := e.db.GetLatestRepricePrice(w.storeID, tsinStr)
-					if !hasEnginePrice || lastEnginePrice != curPlatformPrice {
-						// 确定为商家外部后台自主改价：自动按折算倍数刷新防亏底价
-						newMinPrice := int(math.Round(float64(curPlatformPrice) / storeRatio))
-						if newMinPrice <= 0 {
-							newMinPrice = 1
-						}
-						_ = e.db.UpdateTargetMinPrice(w.storeID, key, newMinPrice)
-						if tgt, ok := activeTargets[key]; ok {
-							tgt.MinPrice = newMinPrice
-							activeTargets[key] = tgt
-						} else if tgt, ok := activeTargets[tsinStr]; ok {
-							tgt.MinPrice = newMinPrice
-							activeTargets[tsinStr] = tgt
-						}
-						e.Log(fmt.Sprintf("🛡️ 检测到平台后台零售价外部变动 (TSIN: %s, 原价: R%d -> 现价: R%d)，已按 %.1f 倍自动更新防亏底价为 R%d",
-							tsinStr, oldItem.SellingPrice, curPlatformPrice, storeRatio, newMinPrice), "INFO", w.storeID, w.storeName)
-					}
-				}
-			}
 
 			cachedItems = append(cachedItems, db.CachedOffer{
 				StoreID:         w.storeID,
@@ -623,13 +804,18 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 		_ = e.db.SaveStoreCachedOffers(w.storeID, cachedItems)
 	}
 
-	for key, target := range activeTargets {
+	// 多变体商品的颜色/尺码解析缓存（按 PLID 缓存，避免同一轮内重复调用卖家目录接口）。
+	variantCache := make(map[string][]api.CatalogueMPVProduct)
+	publicVariantCache := make(map[string]*api.PublicBuybox)
+	publicErrors := make(map[string]error)
+	mpvRateLimited := false
+
+	for key := range activeTargets {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-
 		w.mu.RLock()
 		isPaused := w.isPaused
 		w.mu.RUnlock()
@@ -651,7 +837,6 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 		if len(parts) > 1 {
 			plid = parts[1]
 		}
-		minPrice := target.MinPrice
 
 		var curPrice int
 		var offerID string
@@ -673,7 +858,15 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 			imageURL = o.TSIN.ImageURL
 		} else {
 			offerResp, err := apiClient.GetOffersPage(1, 1, tsinID)
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil || len(offerResp.Offers) == 0 {
+				e.Log(fmt.Sprintf("⚠️ 无法读取监控商品报价，跳过 TSIN %s: %v", tsinID, err), "WARN", store.ID, store.Name)
+				continue
+			}
+			if curOfferTSIN := api.AnyToString(offerResp.Offers[0].TSINID); curOfferTSIN != tsinID {
+				e.Log(fmt.Sprintf("⚠️ 返回报价的 TSIN %s 与监控 TSIN %s 不符，跳过调价", curOfferTSIN, tsinID), "WARN", store.ID, store.Name)
 				continue
 			}
 			curOffer := offerResp.Offers[0]
@@ -692,7 +885,7 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 
 		owner, err := e.db.ClaimRepriceProduct(w.storeID, tsinID, plid)
 		if err != nil {
-			e.Log(fmt.Sprintf("同链接防竞争校验失败，跳过商品 (TSIN: %s): %v", tsinID, err), "ERROR", w.storeID, w.storeName)
+			e.Log(fmt.Sprintf("同链接防竞争校验失败，跳过商品 (TSIN: %s): %v", tsinID, err), "ERROR", w.storeID, store.Name)
 			continue
 		}
 		if owner != w.storeID {
@@ -700,7 +893,7 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 			if ownerStore, err := e.db.GetStore(owner); err == nil && ownerStore != nil {
 				ownerName = ownerStore.Name
 			}
-			e.Log(fmt.Sprintf("同链接防竞争：商品 (TSIN: %s, PLID: %s) 由店铺 [%s] 负责改价，当前店铺自动跳过", tsinID, plid, ownerName), "INFO", w.storeID, w.storeName)
+			e.Log(fmt.Sprintf("同链接防竞争：商品 (TSIN: %s, PLID: %s) 由店铺 [%s] 负责改价，当前店铺自动跳过", tsinID, plid, ownerName), "INFO", w.storeID, store.Name)
 			continue
 		}
 
@@ -708,88 +901,173 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 		w.totalChecked++
 		w.mu.Unlock()
 
-		mpv, err := apiClient.GetMPVByTSIN(tsinID)
 		bestPrice := 0
-		competing := 1
-		if err == nil && mpv != nil {
-			bestPrice = int(mpv.BestPrice)
-			competing = api.AnyToInt(mpv.CompetingOffers)
+		competing := 0 // 0 表示卖家接口未确认报价数量，不能据此判定独家。
+		if !mpvRateLimited {
+			mpv, err := apiClient.GetMPVByTSIN(tsinID)
+			if err == nil && mpv != nil {
+				bestPrice = int(mpv.BestPrice)
+				competing = api.AnyToInt(mpv.CompetingOffers)
+			} else if ctx.Err() == nil {
+				var limited *api.RateLimitError
+				if errors.As(err, &limited) {
+					mpvRateLimited = true
+					e.Log("⚠️ 卖家目录查询持续限流，本轮暂停后续 MPV 搜索；继续核对前台报价，无法确认报价完整或独家时跳过调价", "WARN", store.ID, store.Name)
+				} else {
+					e.Log(fmt.Sprintf("⚠️ 卖家目录查询失败 (TSIN: %s): %v", tsinID, err), "WARN", store.ID, store.Name)
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return
 		}
 
-		if bestPrice <= 0 && plid != "" {
-			bestPrice = apiClient.GetPublicPrice(plid)
+		// 通过前台商品详情页获取"不含自己"的最低竞品价。
+		// 卖家 API 的 bestPrice 是市场最低价（自己就是最低价时它等于我方售价），
+		// 仅凭它无法判断竞品是否涨价，因此必须补充前台买盒报价列表才能实现跟随涨价。
+		competitorPrice := 0
+		soloConfirmed := false
+		quoteConfirmed := false
+		if plid != "" {
+			bb, bbErr := publicVariantCache[plid], publicErrors[plid]
+			if bb == nil && bbErr == nil {
+				bb, bbErr = apiClient.GetPublicBuybox(plid)
+				if bbErr == nil {
+					publicVariantCache[plid] = bb
+				} else {
+					publicErrors[plid] = bbErr // 同一轮不重复请求获取失败的商品主页。
+				}
+			}
+			if bbErr == nil && bb != nil {
+				if !bb.MatchesTSIN(tsinID) {
+					if resolved, ok := e.resolveVariantBuybox(apiClient, plid, tsinID, variantCache); ok {
+						bb = resolved
+					} else {
+						// 卖家目录的颜色名不一定等于前台的规格值，例如 1pc/2pcs/3pcs。
+						bb, bbErr = apiClient.ResolvePublicBuyboxByTSIN(plid, tsinID, bb, publicVariantCache)
+					}
+				}
+				if bbErr == nil {
+					var quoteReason string
+					competitorPrice, soloConfirmed, quoteReason = buyboxPrices(bb, tsinID, sellerID, curPrice, competing)
+					quoteConfirmed = quoteReason == ""
+					if quoteReason != "" {
+						e.Log(fmt.Sprintf("ℹ️ [%s] %s (TSIN: %s)", truncate(title, 20), quoteReason, tsinID), "WARN", w.storeID, store.Name)
+					}
+					// 只允许具体 TSIN 的真实报价补充最低价，不采用跨规格的汇总起价。
+					if bestPrice <= 0 && bb.MatchesTSIN(tsinID) {
+						bestPrice = bb.CompetitorLowestPrice("", 0)
+					}
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if bbErr != nil {
+				e.Log(fmt.Sprintf("⚠️ [%s] 获取具体规格竞品报价失败 (TSIN: %s, PLID: %s): %v", truncate(title, 20), tsinID, plid, bbErr), "WARN", w.storeID, store.Name)
+				e.reportPriceFetchFailure(store.Name, tsinID, plid, bbErr)
+			}
+		} else {
+			e.Log(fmt.Sprintf("⚠️ [%s] 缺少 PLID，无法获取竞品报价 (TSIN: %s)", truncate(title, 20), tsinID), "WARN", w.storeID, store.Name)
+		}
+		// 抓价可能耗时较长，计算前读取最新底价及勾选状态，避免整轮沿用旧配置。
+		target, err := e.db.LoadStoreTarget(w.storeID, key)
+		if err != nil {
+			e.Log(fmt.Sprintf("⚠️ 读取最新监控配置失败，跳过调价 (TSIN: %s): %v", tsinID, err), "WARN", w.storeID, store.Name)
+			continue
+		}
+		if !target.Selected || target.MinPrice <= 0 || target.MaxPrice < 0 || (target.MaxPrice > 0 && target.MaxPrice < target.MinPrice) {
+			continue
+		}
+		minPrice := target.MinPrice
+		floorRecovery := curPrice > 0 && curPrice < minPrice && (target.MaxPrice <= 0 || minPrice <= target.MaxPrice)
+		if !quoteConfirmed && !floorRecovery {
+			// bestPrice 也包含自身报价且可能延迟更新，不能用它追降自己的旧价，
+			// 也不把它写成已经确认的竞品价覆盖历史数据。
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		if !quoteConfirmed {
+			// 已确认本店具体 TSIN 的售价，恢复商家明确设置的底价不依赖竞品报价。
+			// 未确认的市场数据不能驱动其他调价或写入竞品缓存。
+			competitorPrice, bestPrice, competing = 0, 0, 0
+			soloConfirmed = false
+			e.Log(fmt.Sprintf("🛡️ 当前售价 R%d 低于已保存底价 R%d，仅执行底价回调 (TSIN: %s)", curPrice, minPrice, tsinID), "WARN", w.storeID, store.Name)
+		}
+
+		// 展示用的竞品参考价：优先使用真实竞品价，其次退回市场最低价。
+		refPrice := bestPrice
+		if competitorPrice > 0 {
+			refPrice = competitorPrice
 		}
 
 		priority := "solo"
 		diff := 0
-		if competing > 1 {
-			if bestPrice > 0 {
-				if curPrice <= bestPrice {
+		if competing > 1 || competitorPrice > 0 {
+			if refPrice > 0 {
+				if curPrice <= refPrice {
 					priority = "winning"
 				} else {
 					priority = "losing"
-					diff = curPrice - bestPrice
+					diff = curPrice - refPrice
 				}
 			} else {
 				priority = "winning"
 			}
 		}
-		if bestPrice > 0 {
-			_ = e.db.UpdateStoreSingleMPV(w.storeID, tsinID, bestPrice, competing, priority, diff)
+		if refPrice > 0 {
+			_ = e.db.UpdateStoreSingleMPV(w.storeID, tsinID, refPrice, competing, priority, diff)
 		}
-
-		if bestPrice <= 0 {
-			e.Log(fmt.Sprintf("[%s] 未获取到竞品价格 (TSIN: %s)", truncate(title, 20), tsinID), "DEBUG", w.storeID, w.storeName)
+		if bestPrice <= 0 && competitorPrice <= 0 && !soloConfirmed && !floorRecovery {
+			e.Log(fmt.Sprintf("[%s] 未获取到竞品价格 (TSIN: %s)", truncate(title, 20), tsinID), "DEBUG", w.storeID, store.Name)
 			time.Sleep(300 * time.Millisecond)
 			continue
 		}
 
-		newPrice := -1
-		actionDesc := ""
-
-		if bestPrice < curPrice {
-			newPrice = bestPrice - decreaseStep
-			if minPrice > 0 && newPrice < minPrice {
-				newPrice = minPrice
-				actionDesc = fmt.Sprintf("竞品低价 R%d，触碰底价保护 R%d", bestPrice, minPrice)
-			} else {
-				actionDesc = fmt.Sprintf("竞品低价 R%d，跟降 R%d 至 R%d", bestPrice, decreaseStep, newPrice)
-			}
-		} else if bestPrice >= curPrice {
-			if bestPrice > curPrice+increaseStep {
-				newPrice = bestPrice - increaseStep
-				actionDesc = fmt.Sprintf("竞品价更高 R%d，跟涨 R%d 至 R%d", bestPrice, increaseStep, newPrice)
-			}
-		}
+		decision := decidePrice(curPrice, competitorPrice, bestPrice, minPrice, target.MaxPrice, decreaseStep, increaseStep, soloConfirmed)
+		newPrice := decision.NewPrice
+		actionDesc := decision.Reason
 
 		if newPrice > 0 && newPrice != curPrice {
-			rrp := int(float64(newPrice) * rrpRatio)
+			if ctx.Err() != nil {
+				return
+			}
 			if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
 				return
 			}
-			if err := apiClient.UpdateOfferPrice(offerID, newPrice, rrp); err == nil {
+			// 会员校验也可能等待网络，提交前再次确认，配置变化后丢弃本次旧决策。
+			latest, err := e.db.LoadStoreTarget(w.storeID, key)
+			if err != nil || !latest.Selected || latest.MinPrice != minPrice || latest.MaxPrice != target.MaxPrice || newPrice < latest.MinPrice {
+				e.Log(fmt.Sprintf("⚠️ 提交前监控配置已变化或无法读取，跳过旧调价决策 (TSIN: %s)", tsinID), "WARN", w.storeID, store.Name)
+				continue
+			}
+			if err := apiClient.UpdateOfferPrice(offerID, newPrice); err == nil {
 				w.mu.Lock()
 				w.totalRepriced++
 				w.mu.Unlock()
 
-				actionType := "跟降"
-				if strings.Contains(actionDesc, "底价") {
-					actionType = "底价保护"
-				} else if newPrice > curPrice {
-					actionType = "跟涨"
+				actionType := decision.Action
+				if actionType == "" {
+					actionType = "调价"
 				}
-				_ = e.db.RecordStoreReprice(w.storeID, key, tsinID, sku, title, imageURL, w.storeName, actionType, curPrice, newPrice, bestPrice, actionDesc)
-				_ = e.db.UpdateStoreSingleMPV(w.storeID, tsinID, bestPrice, competing, "winning", 0)
-				_ = e.db.UpdateCachedOfferPrice(w.storeID, tsinID, newPrice, rrp)
+				_ = e.db.RecordStoreReprice(w.storeID, key, tsinID, sku, title, imageURL, store.Name, actionType, curPrice, newPrice, refPrice, actionDesc)
+				if quoteConfirmed && refPrice > 0 {
+					priority, diff = "winning", 0
+					if newPrice > refPrice {
+						priority, diff = "losing", newPrice-refPrice
+					}
+					_ = e.db.UpdateStoreSingleMPV(w.storeID, tsinID, refPrice, competing, priority, diff)
+				}
+				_ = e.db.UpdateCachedOfferPrice(w.storeID, tsinID, newPrice, 0)
 
-				e.Log(fmt.Sprintf("✅ [调价成功] %s... (TSIN:%s) | 原价: R%d -> 新价: R%d (RRP: R%d) | 原因: %s",
-					truncate(title, 22), tsinID, curPrice, newPrice, rrp, actionDesc), "SUCCESS", w.storeID, w.storeName)
+				e.Log(fmt.Sprintf("✅ [调价成功] %s... (TSIN:%s) | 原价: R%d -> 新价: R%d | 原因: %s",
+					truncate(title, 22), tsinID, curPrice, newPrice, actionDesc), "SUCCESS", w.storeID, store.Name)
 			} else {
-				e.Log(fmt.Sprintf("❌ [调价失败] %s...: %v", truncate(title, 22), err), "ERROR", w.storeID, w.storeName)
+				e.Log(fmt.Sprintf("❌ [调价失败] %s...: %v", truncate(title, 22), err), "ERROR", w.storeID, store.Name)
 			}
 		} else {
-			e.Log(fmt.Sprintf("✓ [%s] 价格保持 R%d (竞品 R%d, 底价保护 R%d)",
-				truncate(title, 20), curPrice, bestPrice, minPrice), "DEBUG", w.storeID, w.storeName)
+			e.Log(fmt.Sprintf("✓ [%s] 价格保持 R%d (TSIN: %s, 竞品 R%d, 市场最低 R%d, 底价 R%d, 封顶 R%d) | 原因: %s",
+				truncate(title, 20), curPrice, tsinID, competitorPrice, bestPrice, minPrice, target.MaxPrice, actionDesc), "DEBUG", w.storeID, store.Name)
 		}
 
 		time.Sleep(300 * time.Millisecond)
@@ -799,148 +1077,48 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 	checked := w.totalChecked
 	repriced := w.totalRepriced
 	w.mu.RUnlock()
-	e.Log(fmt.Sprintf("🏁 店铺 [%s] 本轮巡检完成！累计巡检: %d 次，累计改价: %d 次", w.storeName, checked, repriced), "INFO", w.storeID, w.storeName)
+	e.Log(fmt.Sprintf("🏁 店铺 [%s] 本轮巡检完成！累计巡检: %d 次，累计改价: %d 次", store.Name, checked, repriced), "INFO", w.storeID, store.Name)
 }
 
-type FollowItem struct {
-	URL      string `json:"url"`
-	Stock    int    `json:"stock"`
-	MinPrice int    `json:"min_price"`
-}
-
-func (e *Engine) RunFollowBatch(storeID string, items []FollowItem) (bool, string) {
-	if strings.TrimSpace(storeID) == "" || storeID == "all" {
-		return false, "请选择有效店铺"
+// resolveVariantBuybox 针对多变体商品，先通过卖家目录接口把我方 TSIN 映射到颜色/尺码，
+// 再按具体变体查询前台买盒报价。
+// 只接受 TSIN 一致的报价，不能通过价格推断规格。
+func (e *Engine) resolveVariantBuybox(apiClient *api.Client, plid, tsinID string, cache map[string][]api.CatalogueMPVProduct) (*api.PublicBuybox, bool) {
+	products, cached := cache[plid]
+	if !cached {
+		var err error
+		products, err = apiClient.GetCatalogueMPVByPLID(plid)
+		if err != nil {
+			cache[plid] = nil // 本轮不再重试，避免反复打接口
+			return nil, false
+		}
+		cache[plid] = products
 	}
-	if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
-		return false, "请登录并开通有效 VIP"
-	}
-	w := e.getOrCreateWorker(storeID)
-	w.mu.Lock()
-	if w.followRunning {
-		w.mu.Unlock()
-		return false, "跟卖任务正在运行中"
-	}
-	w.followRunning = true
-	w.mu.Unlock()
-
-	go e.executeFollowBatch(w, items)
-	return true, "跟卖任务已在后台启动"
-}
-
-func (e *Engine) executeFollowBatch(w *StoreWorker, items []FollowItem) {
-	defer func() {
-		w.mu.Lock()
-		w.followRunning = false
-		w.mu.Unlock()
-	}()
-
-	store, err := e.db.GetStore(w.storeID)
-	if err != nil || store == nil {
-		e.Log("❌ 未找到店铺配置", "ERROR", w.storeID, w.storeName)
-		return
-	}
-	apiClient := e.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
-
-	e.Log(fmt.Sprintf("🛒 店铺 [%s] 开始执行批量跟卖任务，共 %d 条目标...", store.Name, len(items)), "INFO", w.storeID, store.Name)
-	successCount := 0
-	newTargets := make(map[string]config.Target)
-
-	for idx, item := range items {
-		if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
-			e.Log("会员验证失效，已停止跟卖任务", "WARN", w.storeID, w.storeName)
-			return
-		}
-		urlOrPLID := strings.TrimSpace(item.URL)
-		minPrice := item.MinPrice
-
-		cleanPLID := urlOrPLID
-		if strings.Contains(strings.ToUpper(urlOrPLID), "PLID") {
-			pos := strings.Index(strings.ToUpper(urlOrPLID), "PLID")
-			sub := urlOrPLID[pos+4:]
-			for _, delim := range []string{"?", "&", "/", "#"} {
-				if idx := strings.Index(sub, delim); idx != -1 {
-					sub = sub[:idx]
-				}
-			}
-			cleanPLID = sub
-		}
-
-		if cleanPLID == "" {
-			continue
-		}
-
-		e.Log(fmt.Sprintf("[%d/%d] 正在查询 PLID: %s 的商品变体...", idx+1, len(items), cleanPLID), "INFO", w.storeID, store.Name)
-		results, err := apiClient.GetMPVByPLID(cleanPLID)
-		if err != nil || len(results) == 0 {
-			e.Log(fmt.Sprintf("⚠️ 未找到 PLID %s 对应商品或无返回", cleanPLID), "WARN", w.storeID, store.Name)
-			time.Sleep(1500 * time.Millisecond)
-			continue
-		}
-
-		followedInPLID := 0
-		for _, mpv := range results {
-			if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
-				return
-			}
-			hasOfferStr := fmt.Sprintf("%v", mpv.HasOffer)
-			if strings.ToLower(hasOfferStr) == "false" {
-				gtin := mpv.GTIN
-				tsinID := api.AnyToString(mpv.TSINID)
-				productlineID := api.AnyToString(mpv.ProductlineID)
-				bestPrice := int(mpv.BestPrice)
-
-				offerPrice := bestPrice - 1
-				if offerPrice < minPrice && minPrice > 0 {
-					offerPrice = minPrice
-				}
-				if offerPrice < 1 {
-					offerPrice = 100
-				}
-				rrp := int(float64(offerPrice) * 1.2)
-
-				if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
-					return
-				}
-				if err := apiClient.CreateOffer(gtin, offerPrice, rrp, -1); err == nil {
-					followedInPLID++
-					successCount++
-					w.mu.Lock()
-					w.totalFollowed++
-					w.mu.Unlock()
-
-					key := fmt.Sprintf("%s/%s", tsinID, productlineID)
-					newTargets[key] = config.Target{
-						Selected: true,
-						MinPrice: minPrice,
-						MaxPrice: 0,
-					}
-					if e.db != nil {
-						_ = e.db.RecordStoreFollow(w.storeID, item.URL, tsinID, productlineID, gtin, item.Stock, minPrice, "SUCCESS", fmt.Sprintf("售价: R%d, RRP: R%d", offerPrice, rrp))
-					}
-					e.Log(fmt.Sprintf("🎉 成功跟卖 GTIN:%s (TSIN:%s) | 售价: R%d, RRP: R%d", gtin, tsinID, offerPrice, rrp), "SUCCESS", w.storeID, store.Name)
-				} else {
-					if e.db != nil {
-						_ = e.db.RecordStoreFollow(w.storeID, item.URL, tsinID, productlineID, gtin, item.Stock, minPrice, "FAILED", err.Error())
-					}
-					e.Log(fmt.Sprintf("❌ 跟卖失败 GTIN:%s: %v", gtin, err), "ERROR", w.storeID, store.Name)
-				}
-				time.Sleep(1500 * time.Millisecond)
-			}
-		}
-
-		if followedInPLID == 0 {
-			e.Log(fmt.Sprintf("ℹ️ PLID %s 全部变体均已有 Offer 或不可跟卖", cleanPLID), "DEBUG", w.storeID, store.Name)
-		}
-		time.Sleep(2 * time.Second)
+	if len(products) == 0 {
+		return nil, false
 	}
 
-	if len(newTargets) > 0 && e.db != nil {
-		_ = e.db.SaveStoreTargets(w.storeID, newTargets)
-		e.Log(fmt.Sprintf("💾 已将新跟卖的 %d 个商品自动加入店铺 [%s] 监控列表并存入数据库", len(newTargets), store.Name), "SUCCESS", w.storeID, store.Name)
+	variant, found := api.FindVariant(products, tsinID)
+	if !found {
+		return nil, false
+	}
+	colour := variant.ColorName
+	if colour == "" {
+		colour = variant.BasicColors
+	}
+	size := variant.Size
+	if colour == "" && size == "" {
+		return nil, false
 	}
 
-	e.Log(fmt.Sprintf("🏁 店铺 [%s] 批量跟卖完成！成功上架 Offer: %d 个", store.Name, successCount), "SUCCESS", w.storeID, store.Name)
+	bb, err := apiClient.GetPublicBuyboxForVariant(plid, colour, size)
+	if err != nil || bb == nil {
+		return nil, false
+	}
+	if !bb.MatchesTSIN(tsinID) {
+		return nil, false
+	}
+	return bb, true
 }
 
 func truncate(str string, maxLen int) string {
