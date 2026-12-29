@@ -137,6 +137,14 @@ func TestOfficialOffersAllAndBatchLeadtimeStock(t *testing.T) {
 		t.Fatalf("unexpected upstream batch payload: %+v", submittedBatch)
 	}
 
+	jobs, err := database.GetStoreBatchJobs("s1", 10)
+	if err != nil || len(jobs) != 1 || jobs[0].BatchID != "batch-999" || jobs[0].ActionType != "batch_leadtime_stock" || jobs[0].ItemCount != 1 || jobs[0].Status != "Pending" {
+		t.Fatalf("submitted job missing from store: %+v %v", jobs, err)
+	}
+	if err := database.RecordStoreBatchJob("s2", "batch-999", "batch_update", 3, "Pending"); err != nil {
+		t.Fatal(err)
+	}
+
 	// 3. GET /api/official/offers/batch/status normalizes "result" -> both "result" and "results"
 	reqStatus := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8000/api/official/offers/batch/status?batch_id=batch-999", nil)
 	reqStatus.Header.Set("X-Store-Id", "s1")
@@ -155,5 +163,11 @@ func TestOfficialOffersAllAndBatchLeadtimeStock(t *testing.T) {
 	}
 	if len(statusPayload.Result) != 2 || len(statusPayload.Results) != 2 {
 		t.Fatalf("expected both result and results normalized with 2 items, got result=%d results=%d", len(statusPayload.Result), len(statusPayload.Results))
+	}
+	for id, want := range map[string]string{"s1": "Completed", "s2": "Pending"} {
+		jobs, err := database.GetStoreBatchJobs(id, 10)
+		if err != nil || len(jobs) != 1 || jobs[0].Status != want || strings.Contains(jobs[0].ResultSummary, "INVALID_WAREHOUSE") != (id == "s1") {
+			t.Fatalf("batch status mixed stores: %s %+v %v", id, jobs, err)
+		}
 	}
 }

@@ -155,7 +155,7 @@ export interface StoreSummary {
   name: string
   group: string
   api_configured: boolean
-  status: Pick<EngineStatus, 'is_running' | 'is_paused'>
+  status: Pick<EngineStatus, 'is_running' | 'is_paused' | 'verification_required' | 'membership_verification_required'>
 }
 
 export interface Store {

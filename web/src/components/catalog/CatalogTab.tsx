@@ -127,6 +127,7 @@ export const CatalogTab: React.FC = () => {
     setLoading(true)
     try {
       const res = await api.getAllOfficialOffers()
+      if (res.store_id !== api.storeId) throw new Error('商品目录与当前店铺不匹配，请重新加载')
       const loaded = res.offers || []
       setOffers(loaded)
       setTotal(res.total_results || loaded.length)

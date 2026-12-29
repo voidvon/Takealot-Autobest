@@ -8,7 +8,7 @@ export const WindowsControls: React.FC = () => {
     const isWin = typeof navigator !== 'undefined' && /Win/.test(navigator.platform || navigator.userAgent)
     const isWails = typeof window !== 'undefined' && Boolean((window as any).runtime)
     // 如果是 Windows 或在非 Mac 的 Wails 环境下运行，则启用 Windows 样式控制按钮
-    setIsWindows(isWin || (!/Mac/.test(navigator.userAgent) && isWails))
+    setIsWindows(isWails && (isWin || !/Mac/.test(navigator.userAgent)))
 
     const checkMaximized = () => {
       const rt = (window as any).runtime

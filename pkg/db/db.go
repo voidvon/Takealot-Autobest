@@ -592,22 +592,22 @@ func (d *DB) DeleteStore(id string) error {
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.Exec(`DELETE FROM reprice_owners WHERE store_id = ?`, id); err != nil {
-		return err
+	for _, query := range []string{
+		`DELETE FROM reprice_owners WHERE store_id = ?`,
+		`DELETE FROM reprice_targets WHERE store_id = ?`,
+		`DELETE FROM cached_offers WHERE store_id = ?`,
+		`DELETE FROM reprice_history WHERE store_id = ?`,
+		`DELETE FROM follow_history WHERE store_id = ?`,
+		`DELETE FROM batch_jobs WHERE store_id = ?`,
+		`DELETE FROM shipment_items WHERE shipment_id IN (SELECT id FROM shipments WHERE store_id = ?)`,
+		`DELETE FROM shipments WHERE store_id = ?`,
+		`DELETE FROM dc_bookings WHERE store_id = ?`,
+		`DELETE FROM stores WHERE id = ?`,
+	} {
+		if _, err := tx.Exec(query, id); err != nil {
+			return err
+		}
 	}
-	_, _ = tx.Exec(`DELETE FROM reprice_targets WHERE store_id = ?`, id)
-	_, _ = tx.Exec(`DELETE FROM cached_offers WHERE store_id = ?`, id)
-	_, _ = tx.Exec(`DELETE FROM reprice_history WHERE store_id = ?`, id)
-	_, _ = tx.Exec(`DELETE FROM follow_history WHERE store_id = ?`, id)
-	_, _ = tx.Exec(`DELETE FROM batch_jobs WHERE store_id = ?`, id)
-	_, _ = tx.Exec(`DELETE FROM shipment_items WHERE shipment_id IN (SELECT id FROM shipments WHERE store_id = ?)`, id)
-	_, _ = tx.Exec(`DELETE FROM shipments WHERE store_id = ?`, id)
-	_, _ = tx.Exec(`DELETE FROM dc_bookings WHERE store_id = ?`, id)
-	_, err = tx.Exec(`DELETE FROM stores WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-
 	return tx.Commit()
 }
 
@@ -731,6 +731,9 @@ func (d *DB) saveTargetGroups(groups map[string]map[string]config.Target, requir
 			}
 		}
 		for key, t := range targets {
+			if key == "" || (t.StoreID != "" && t.StoreID != storeID) {
+				return ErrStoreID
+			}
 			// A canonical TSIN/PLID replaces the old TSIN-only monitor, otherwise
 			// both rows can independently drive the same offer with different floors.
 			if parts := strings.SplitN(key, "/", 2); len(parts) == 2 {
@@ -739,9 +742,6 @@ func (d *DB) saveTargetGroups(groups map[string]map[string]config.Target, requir
 				}
 			} else if canonicalTSINs[key] {
 				continue
-			}
-			if key == "" || (t.StoreID != "" && t.StoreID != storeID) {
-				return ErrStoreID
 			}
 			sel := 0
 			if t.Selected {

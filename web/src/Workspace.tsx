@@ -49,7 +49,10 @@ export default function Workspace({
   const needsDetail = currentStoreId !== 'all' && activeTab === 'settings'
 
   useEffect(() => {
-    if (!needsDetail) return
+    if (!needsDetail) {
+      setCurrentStore(undefined)
+      return
+    }
     const controller = new AbortController()
     setDetailError('')
     management.getStoreDetail(currentStoreId, controller.signal).then(({ store }) => {
@@ -75,6 +78,8 @@ export default function Workspace({
   const [status, setStatus] = useState<EngineStatus>({
     is_running: summary?.status.is_running ?? false,
     is_paused: summary?.status.is_paused ?? false,
+    verification_required: summary?.status.verification_required,
+    membership_verification_required: summary?.status.membership_verification_required,
     total_checked: 0,
     total_repriced: 0,
     countdown_seconds: 0,
@@ -122,6 +127,10 @@ export default function Workspace({
 
   async function control(action: 'start' | 'pause' | 'stop', batch = api.overview) {
     if (loadingAction || api.signal.aborted) return
+    if (action === 'start' && !stores.length) {
+      onCreate()
+      return
+    }
     if (action === 'start' && !accountStatus?.eligible) {
       onOpenAccount()
       return

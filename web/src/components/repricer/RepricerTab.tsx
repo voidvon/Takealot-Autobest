@@ -97,7 +97,7 @@ export const RepricerTab: React.FC = () => {
       const list = await api.getRepriceHistory(200)
       setHistoryRecords(list || [])
     } catch (err: any) {
-      console.error('获取调价运行日志失败:', err)
+      if (!api.signal.aborted) console.error('获取调价运行日志失败:', err)
     } finally {
       setLogsLoading(false)
     }
@@ -109,6 +109,10 @@ export const RepricerTab: React.FC = () => {
     try {
       const res = await api.getOffers(sync)
       if (res.success && res.offers) {
+        if (res.offers.some(offer => !offer.store_id || offer.store_id === 'all' ||
+          (!api.overview && offer.store_id !== api.storeId))) {
+          throw new Error('商品与当前店铺不匹配，请重新加载')
+        }
         setOffers(res.offers)
         setSavedOffers(res.offers)
         if (sync) {
@@ -256,7 +260,11 @@ export const RepricerTab: React.FC = () => {
       }, offer.store_id)
       toast.success('商品售价已更新', `售价 R ${editOffer.newPrice}，已保留底价和封顶价`)
       setEditOffer({ open: false })
-      await loadOffers()
+      // A price edit must not discard unsaved selections in this or another store.
+      const updatePrice = (rows: OfferViewModel[]) => rows.map(row =>
+        offerIdentity(row) === offerIdentity(offer) ? { ...row, selling_price: editOffer.newPrice! } : row)
+      setOffers(updatePrice)
+      setSavedOffers(updatePrice)
     } catch (err: any) {
       setEditOffer((prev) => ({ ...prev, error: err.message || '修改价格失败，请重试' }))
     } finally {

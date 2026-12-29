@@ -532,8 +532,10 @@ func (e *Engine) GetAllStatus() Status {
 // RepriceState reads existing workers without allocating one or loading
 // store credentials just to render the management list.
 type RepriceState struct {
-	IsRunning bool `json:"is_running"`
-	IsPaused  bool `json:"is_paused"`
+	IsRunning                      bool `json:"is_running"`
+	IsPaused                       bool `json:"is_paused"`
+	VerificationRequired           bool `json:"verification_required,omitempty"`
+	MembershipVerificationRequired bool `json:"membership_verification_required,omitempty"`
 }
 
 func (e *Engine) RepriceState(storeID string) RepriceState {
@@ -545,7 +547,12 @@ func (e *Engine) RepriceState(storeID string) RepriceState {
 	}
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return RepriceState{IsRunning: w.isRunning, IsPaused: w.isPaused}
+	return RepriceState{
+		IsRunning:                      w.isRunning,
+		IsPaused:                       w.isPaused || w.verificationRequired || w.membershipVerificationRequired,
+		VerificationRequired:           w.verificationRequired,
+		MembershipVerificationRequired: w.membershipVerificationRequired,
+	}
 }
 
 func (e *Engine) GetStatus(storeID string) Status {
@@ -749,7 +756,7 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 
 	// 缓存店铺在线名称
 	if store.SellerName != seller.DisplayName && seller.DisplayName != "" {
-		_ = e.db.SetSellerName(store.ID, seller.DisplayName)
+		_ = e.db.SetSellerName(store.ID, store.Authorization, seller.DisplayName)
 	}
 
 	maxFetch := store.MaxFetchOffers

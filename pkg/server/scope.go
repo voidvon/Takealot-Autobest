@@ -84,10 +84,10 @@ func (s *Server) scoped(h storeHandler, overview bool) http.HandlerFunc {
 	}
 }
 
-func (s *Server) storeClient(w http.ResponseWriter, st *db.Store) *api.Client {
+func (s *Server) storeClient(w http.ResponseWriter, r *http.Request, st *db.Store) *api.Client {
 	if st.ID == "all" || strings.TrimSpace(st.Authorization) == "" || s.clientPool == nil {
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "请先配置店铺 API 授权"})
 		return nil
 	}
-	return s.clientPool.GetOrCreate(st.ID, st.Authorization, st.ProxyURL)
+	return s.clientPool.GetOrCreate(st.ID, st.Authorization, st.ProxyURL).WithContext(r.Context())
 }

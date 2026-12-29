@@ -166,3 +166,46 @@ func TestLegacyStoreBusinessLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreDeleteRollsBackOnFailedCleanup(t *testing.T) {
+	d, err := New(filepath.Join(t.TempDir(), "delete.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	for _, id := range []string{"a", "b"} {
+		if err := d.SaveStore(Store{ID: id, Name: id}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SaveStoreTargets(id, map[string]config.Target{"123/456": {MinPrice: 100}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RecordStoreBatchJob(id, "job", "stock", 1, "pending"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.conn.Exec(`CREATE TRIGGER fail_job_cleanup BEFORE DELETE ON batch_jobs BEGIN SELECT RAISE(ABORT, 'fixture'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteStore("a"); err == nil {
+		t.Fatal("failed batch cleanup should cancel store deletion")
+	}
+	if _, err := d.GetStore("a"); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := d.CountStoreTargets("a"); err != nil || count != 1 {
+		t.Fatalf("targets not rolled back: %d %v", count, err)
+	}
+	if _, err := d.conn.Exec("DROP TRIGGER fail_job_cleanup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteStore("a"); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]int{"a": 0, "b": 1} {
+		jobs, err := d.GetStoreBatchJobs(id, 10)
+		if err != nil || len(jobs) != want {
+			t.Fatalf("unexpected remaining jobs in %s: %+v %v", id, jobs, err)
+		}
+	}
+}

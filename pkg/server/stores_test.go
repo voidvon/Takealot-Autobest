@@ -85,7 +85,7 @@ func TestStoreManagement(t *testing.T) {
 	if stored, err := d.GetStore("cape"); err != nil || stored.SellerName != "API name" || stored.Name != "Cape Home" {
 		t.Fatalf("creation lost seller name or alias: %+v %v", stored, err)
 	}
-	if err := d.SetSellerName("cape", "Official"); err != nil {
+	if err := d.SetSellerName("cape", "test-secret", "Official"); err != nil {
 		t.Fatal(err)
 	}
 	call("PUT", "", `{"id":"cape","group":"更新","is_active":false}`, "cape", 200)

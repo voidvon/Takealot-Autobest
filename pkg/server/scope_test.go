@@ -49,7 +49,7 @@ func workspaceRequest(t *testing.T, s *Server, method, path, body string, code i
 func TestInvalidStoreCannotReachBusinessHandlers(t *testing.T) {
 	s := workspaceServer(t)
 	for _, path := range []string{
-		"config", "targets", "test_auth", "stores/sync", "follow/start",
+		"config", "targets", "test_auth", "stores/sync", "follow/start", "follow/preview", "targets/prices",
 		"reprice/start", "reprice/pause", "reprice/stop",
 		"official/offers/create", "official/offers/update", "official/offers/status", "official/offers/batch",
 		"fulfillment/shipments/create", "fulfillment/shipments/delete", "fulfillment/shipments/status",
@@ -70,7 +70,7 @@ func TestInvalidStoreCannotReachBusinessHandlers(t *testing.T) {
 		workspaceRequest(t, s, "GET", path, "", 404, "absent")
 		workspaceRequest(t, s, "GET", path+"?store_id=default&store_id=branch", "", 400)
 	}
-	for _, path := range []string{"config", "stores/detail", "official/offers", "official/sales", "official/sales/orders/invoices", "fulfillment/shipments", "fulfillment/bookings"} {
+	for _, path := range []string{"config", "stores/detail", "official/offers", "official/offers/all", "official/sales", "official/sales/orders/invoices", "fulfillment/shipments", "fulfillment/bookings"} {
 		workspaceRequest(t, s, "GET", path, "", 400, "all")
 	}
 	workspaceRequest(t, s, "POST", "official/offers/update", `{"store_id":"branch","tsin_id":"1","min_price":91}`, 400, "all")
@@ -192,4 +192,56 @@ func TestFulfillmentRejectsForeignRecords(t *testing.T) {
 	workspaceRequest(t, s, "POST", "fulfillment/shipments/status", fmt.Sprintf(`{"id":%d,"status":"confirmed"}`, sh.ID), 200, "branch")
 	workspaceRequest(t, s, "POST", "fulfillment/bookings/delete", fmt.Sprintf(`{"id":%d}`, booking.ID), 200, "branch")
 	workspaceRequest(t, s, "POST", "fulfillment/shipments/delete", fmt.Sprintf(`{"id":%d}`, sh.ID), 200, "branch")
+}
+
+func TestMergedWorkspaceOperations(t *testing.T) {
+	s := workspaceServer(t)
+	for _, op := range []string{"start_all", "pause_all", "stop_all"} {
+		workspaceRequest(t, s, "POST", "reprice/"+op, "", 400)
+		workspaceRequest(t, s, "POST", "reprice/"+op, "", 400, "branch")
+	}
+	workspaceRequest(t, s, "POST", "follow/preview", `{"items":[{"url":"PLID500"}]}`, 400, "branch")
+	if s.clientPool.Get("branch") != nil {
+		t.Fatal("preview opened a client without store authorization")
+	}
+	workspaceRequest(t, s, "POST", "targets", `{"123":{"selected":true,"min_price":80}}`, 200, "branch")
+	for _, invalid := range []string{
+		`{"selected":true,"min_price":0}`,
+		`{"min_price":100,"max_price":20}`,
+		`{"min_price":80,"store_id":"branch"}`,
+	} {
+		body := fmt.Sprintf(`{"stores":{"branch":{"123/7":{"min_price":90}},"default":{"123/7":%s}}}`, invalid)
+		workspaceRequest(t, s, "POST", "targets/batch", body, 400, "all")
+	}
+	workspaceRequest(t, s, "POST", "targets/batch", `{"stores":{"branch":{"123":{"store_id":"default"},"123/7":{"min_price":90}}}}`, 400, "all")
+	targets, err := s.db.LoadStoreTargets("branch")
+	if err != nil || len(targets) != 1 || targets["123"].MinPrice != 80 || !targets["123"].Selected {
+		t.Fatalf("partial changes after rejected batch: %+v %v", targets, err)
+	}
+	workspaceRequest(t, s, "POST", "targets/batch", `{"stores":{"branch":{"123/7":{"min_price":90}}}}`, 200, "all")
+	targets, err = s.db.LoadStoreTargets("branch")
+	if err != nil || len(targets) != 1 || targets["123/7"].MinPrice != 90 {
+		t.Fatalf("legacy alias not replaced: %+v %v", targets, err)
+	}
+}
+
+func TestRunningStoreConnectionCannotBeReplacedFromAnotherWindow(t *testing.T) {
+	s := workspaceServer(t)
+	workspaceRequest(t, s, "POST", "config", `{"authorization":"local"}`, 200, "branch")
+	// There are no targets in the temporary database, so this worker never
+	// accesses a seller. It remains running until explicitly stopped.
+	workspaceRequest(t, s, "POST", "reprice/start", "", 200, "branch")
+	defer s.eng.StopReprice("branch")
+	workspaceRequest(t, s, "POST", "config", `{"authorization":"other","interval_minutes":7}`, 409, "branch")
+	workspaceRequest(t, s, "PUT", "stores", `{"id":"branch","proxy_url":"test-proxy"}`, 409, "branch")
+	workspaceRequest(t, s, "PUT", "stores", `{"id":"branch","name":"local alias"}`, 200, "branch")
+	st, err := s.db.GetStore("branch")
+	if err != nil || st.Authorization != "local" || st.ProxyURL != "" || st.IntervalMinutes != 11 || st.Name != "local alias" {
+		t.Fatalf("connection changed: %+v %v", st, err)
+	}
+	workspaceRequest(t, s, "POST", "reprice/stop", "", 200, "branch")
+	workspaceRequest(t, s, "POST", "config", `{"authorization":"other"}`, 200, "branch")
+	if err := s.db.SetSellerName("branch", "local", "obsolete"); err == nil {
+		t.Fatal("accepted previous seller name after credential change")
+	}
 }

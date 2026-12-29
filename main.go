@@ -194,6 +194,7 @@ func run() error {
 	clientPool.SetRequestTransport(app.browserSessions.Do)
 
 	url := "http://" + listener.Addr().String()
+	app.localURL = url
 	httpServer := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	defer httpServer.Close()
 	go func() {

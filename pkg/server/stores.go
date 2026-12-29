@@ -31,7 +31,7 @@ func storeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &invalidType):
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "店铺数据格式错误"})
-	case errors.Is(err, db.ErrStoreConflict):
+	case errors.Is(err, db.ErrStoreConflict), errors.Is(err, errStoreBusy):
 		jsonResponse(w, http.StatusConflict, map[string]string{"error": err.Error()})
 	case errors.Is(err, db.ErrStoreID), errors.Is(err, db.ErrStoreName):
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -40,6 +40,32 @@ func storeError(w http.ResponseWriter, err error) {
 	default:
 		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "店铺数据读写失败"})
 	}
+}
+
+var errStoreBusy = errors.New("请先停止该店铺的跟价任务并等待跟卖结束，再更换授权或代理")
+
+func (s *Server) updateStore(id string, edit func(*db.Store) error) (db.Store, error) {
+	s.storeLifecycle.Lock()
+	defer s.storeLifecycle.Unlock()
+	var busy bool
+	if s.eng != nil {
+		status := s.eng.GetStatus(id)
+		busy = status.IsRunning || status.FollowRunning
+	}
+	store, err := s.db.UpdateStore(id, func(st *db.Store) error {
+		auth, proxy := st.Authorization, st.ProxyURL
+		if err := edit(st); err != nil {
+			return err
+		}
+		if busy && (st.Authorization != auth || st.ProxyURL != proxy) {
+			return errStoreBusy
+		}
+		return nil
+	})
+	if err == nil && s.clientPool != nil {
+		s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
+	}
+	return store, err
 }
 
 // Only the selected store's settings may request its full configuration.
@@ -102,15 +128,12 @@ func (s *Server) handleStores(w http.ResponseWriter, r *http.Request) {
 			storeError(w, db.ErrStoreID)
 			return
 		}
-		store, err := s.db.UpdateStore(target.ID, func(st *db.Store) error {
+		store, err := s.updateStore(target.ID, func(st *db.Store) error {
 			return json.Unmarshal(payload, st)
 		})
 		if err != nil {
 			storeError(w, err)
 			return
-		}
-		if s.clientPool != nil {
-			s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
 		}
 		if s.eng != nil {
 			s.eng.Log(fmt.Sprintf("🏪 店铺 [%s] 配置已更新", store.Name), "INFO", store.ID, store.Name)
@@ -138,17 +161,29 @@ func (s *Server) handleStores(w http.ResponseWriter, r *http.Request) {
 			storeError(w, db.ErrStoreID)
 			return
 		}
+		s.storeLifecycle.Lock()
+		defer s.storeLifecycle.Unlock()
 		if _, err := s.db.GetStore(id); err != nil {
 			storeError(w, err)
 			return
 		}
-		s.eng.StopReprice(id)
+		if s.eng != nil {
+			if s.eng.GetStatus(id).FollowRunning {
+				jsonResponse(w, http.StatusConflict, map[string]string{"error": "跟卖任务正在运行，请等待任务结束后再删除店铺"})
+				return
+			}
+			s.eng.StopReprice(id)
+		}
 		if err := s.db.DeleteStore(id); err != nil {
 			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		s.clientPool.Remove(id)
-		s.eng.Log(fmt.Sprintf("🗑️ 已删除店铺 (ID: %s)", id), "WARN", id)
+		if s.clientPool != nil {
+			s.clientPool.Remove(id)
+		}
+		if s.eng != nil {
+			s.eng.Log(fmt.Sprintf("🗑️ 已删除店铺 (ID: %s)", id), "WARN", id)
+		}
 		jsonResponse(w, http.StatusOK, map[string]any{
 			"success": true,
 			"message": "店铺已删除",

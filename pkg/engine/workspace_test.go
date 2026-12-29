@@ -29,3 +29,20 @@ func TestWorkspaceReadsDoNotControlTasks(t *testing.T) {
 		t.Fatalf("changed task %+v", st)
 	}
 }
+
+func TestManagementStatusIncludesVerificationPauses(t *testing.T) {
+	e := NewEngine(nil, nil, nil, nil)
+	w := &StoreWorker{storeID: "a", isRunning: true}
+	e.workers["a"] = w
+	for _, reason := range []string{"member", "session", "manual", "none"} {
+		w.membershipVerificationRequired = reason == "member"
+		w.verificationRequired = reason == "session"
+		w.isPaused = reason == "manual"
+		row, detail := e.RepriceState("a"), e.GetStatus("a")
+		if !row.IsRunning || row.IsPaused != (reason != "none") || row.IsPaused != detail.IsPaused ||
+			row.VerificationRequired != detail.VerificationRequired ||
+			row.MembershipVerificationRequired != detail.MembershipVerificationRequired {
+			t.Fatalf("management status for %s: %+v, workspace: %+v", reason, row, detail)
+		}
+	}
+}

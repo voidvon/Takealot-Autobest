@@ -22,6 +22,10 @@ export function HideBrowserSession() {
   return window['go']['main']['App']['HideBrowserSession']();
 }
 
+export function OpenStoreWorkspace(arg1) {
+  return window['go']['main']['App']['OpenStoreWorkspace'](arg1);
+}
+
 export function ReloadBrowserSession(arg1, arg2) {
   return window['go']['main']['App']['ReloadBrowserSession'](arg1, arg2);
 }

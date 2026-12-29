@@ -5,7 +5,7 @@ export const WindowControls: React.FC = () => {
 
   useEffect(() => {
     const isMacPlatform = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.platform || navigator.userAgent)
-    setIsMac(isMacPlatform)
+    setIsMac(isMacPlatform && Boolean((window as any).runtime))
   }, [])
 
   // 非 macOS 环境（如 Windows）不在左侧显示占位符

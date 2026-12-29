@@ -132,3 +132,27 @@ test('leaving during Excel parsing cancels the upload before sending any data', 
     else globalThis.FileReader = previous
   }
 })
+
+test('variant prices, follow preview and stock batches retain their owner', async t => {
+  const calls = observe(t)
+  const a = workspace('a')
+  const overview = workspace('all').client
+  const prices = [{ key: '123/7', min_price: 100, max_price: 250 }]
+  await a.client.getAllOfficialOffers()
+  await a.client.previewFollowBatch([{ url: 'PLID7' }])
+  await a.client.createOfficialBatch([{ offer_id: 123 }], 'batch_leadtime_stock')
+  await overview.saveVariantPrices(prices, 'b')
+  assert.throws(() => a.client.saveVariantPrices(prices, 'b'))
+  assert.throws(() => overview.saveVariantPrices(prices, 'all'))
+  assert.throws(() => overview.previewFollowBatch([]))
+  assert.throws(() => overview.getAllOfficialOffers())
+  a.leave()
+  await assert.rejects(a.client.createOfficialBatch([]), { name: 'AbortError' })
+  assert.deepEqual(calls.map(({ url, id }) => [url, id]), [
+    ['/api/official/offers/all?max_items=10000', 'a'],
+    ['/api/follow/preview', 'a'],
+    ['/api/official/offers/batch', 'a'],
+    ['/api/targets/prices', 'b'],
+  ])
+  assert.deepEqual(calls[3].body.items, prices)
+})

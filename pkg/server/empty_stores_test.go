@@ -26,7 +26,7 @@ func TestEmptyInstallationRequiresExplicitStoreCreation(t *testing.T) {
 	calls := 0
 	pool.SetRequestTransport(func(store, _ string, r *http.Request, _ func(*http.Request) (*http.Response, error)) (*http.Response, error) {
 		calls++
-		if store != "own-shop" || r.Method != "GET" || r.URL.Path != "/v2/seller" {
+		if store != "own-shop" || r.Method != "GET" || r.URL.Path != "/v2/seller" || r.Header.Get("Authorization") != "Key own-test-key" {
 			t.Errorf("unexpected upstream access: %s %s store=%s", r.Method, r.URL, store)
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"seller_id":123,"display_name":"My shop"}`))}, nil
@@ -102,7 +102,7 @@ func TestEmptyInstallationRequiresExplicitStoreCreation(t *testing.T) {
 	}
 	request("POST", "/api/reprice/start", "all", "", 400)
 	request("POST", "/api/stores", "", `{"id":"own-shop","authorization":"Key own-test-key"}`, 400)
-	request("POST", "/api/stores", "", `{"id":"own-shop","name":"My shop","authorization":"Key own-test-key","is_active":true}`, 200)
+	request("POST", "/api/stores", "", `{"id":"own-shop","name":"Local alias","authorization":"Key own-test-key","is_active":true}`, 200)
 	assertStoreCount(1)
 	if calls != 0 {
 		t.Fatalf("local store creation unexpectedly contacted seller API: calls=%d", calls)
@@ -121,9 +121,13 @@ func TestEmptyInstallationRequiresExplicitStoreCreation(t *testing.T) {
 			t.Fatalf("read generated demo records: %s %s", path, w.Body.String())
 		}
 	}
+	request("POST", "/api/stores/sync", "own-shop", "", 200)
+	if calls != 1 {
+		t.Fatalf("expected one explicit seller-name lookup, got %d", calls)
+	}
 	request("PUT", "/api/stores", "", `{"id":"own-shop","is_active":false}`, 200)
 	store, err := database.GetStore("own-shop")
-	if err != nil || store.Name != "My shop" || store.Authorization != "Key own-test-key" || store.IsActive {
+	if err != nil || store.Name != "Local alias" || store.SellerName != "My shop" || store.Authorization != "Key own-test-key" || store.IsActive {
 		t.Fatalf("partial update lost store identity: %+v %v", store, err)
 	}
 	request("DELETE", "/api/stores?id=own-shop", "", "", 200)

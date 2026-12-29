@@ -143,7 +143,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   }
 
   const handleDeleteStore = async (store: Store) => {
-    if (!confirm(`确定要删除店铺 [${store.name}] (ID: ${store.id}) 吗？\n删除后该店铺的历史监控记录将被清理，此操作不可撤回。`)) {
+    if (!confirm(`确定要删除店铺 [${store.name}] (ID: ${store.id}) 吗？\n该店的监控配置、商品缓存、跟价和跟卖历史、批次、发货单与预约都将被删除，无法撤销。`)) {
       return
     }
     try {
@@ -161,7 +161,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const handleTestExistingStore = async (store: Store) => {
     setTestingStoreId(store.id)
     try {
-      const res = await api.testStore(store.authorization, store.proxy_url)
+      const res = await api.testAuth()
       if (res.success) {
         toast.success(`店铺 [${store.name}] 授权测试通过！`, `Takealot 响应: ${res.message}\n当前在售商品: ${res.total_offers ?? '已联通'}`)
       } else {

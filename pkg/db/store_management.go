@@ -146,9 +146,17 @@ func (d *DB) UpdateStore(id string, edit func(*Store) error) (Store, error) {
 	return updated, nil
 }
 
-func (d *DB) SetSellerName(id, name string) error {
+// Ignore a late seller lookup after the shop's authorization changed.
+func (d *DB) SetSellerName(id, authorization, name string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.conn.Exec(`UPDATE stores SET seller_name = ? WHERE id = ?`, name, id)
+	result, err := d.conn.Exec(`UPDATE stores SET seller_name = ? WHERE id = ? AND authorization = ?`, name, id, authorization)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrStoreID
+	}
 	return err
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"takealot/pkg/account"
 	"takealot/pkg/browsersession"
@@ -16,6 +17,7 @@ import (
 // App struct manages desktop window lifecycle
 type App struct {
 	ctx             context.Context
+	localURL        string
 	browserSessions *browsersession.Manager
 	database        *db.DB
 	engine          *engine.Engine
@@ -41,6 +43,24 @@ func (a *App) shutdown(ctx context.Context) {
 	if a.browserSessions != nil {
 		a.browserSessions.Close()
 	}
+}
+
+// OpenStoreWorkspace opens only this instance's local console. The desktop
+// caller supplies a store ID, never a destination URL or seller credentials.
+func (a *App) OpenStoreWorkspace(storeID string) error {
+	if a.localURL == "" || storeID == "" || storeID == "all" {
+		return fmt.Errorf("请选择有效的店铺")
+	}
+	store, err := a.browserStore(storeID)
+	if err != nil {
+		return err
+	}
+	wailsruntime.BrowserOpenURL(a.ctx, storeWorkspaceURL(a.localURL, store.ID))
+	return nil
+}
+
+func storeWorkspaceURL(localURL, storeID string) string {
+	return localURL + "/#/stores/" + url.PathEscape(storeID) + "/dashboard"
 }
 
 // ExportLogs opens a native save dialog because embedded webviews do not

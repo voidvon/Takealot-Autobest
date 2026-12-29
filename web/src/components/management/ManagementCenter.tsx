@@ -1,6 +1,6 @@
 import { useState, type CSSProperties } from 'react'
 import {
-  Activity, ArrowRight, ChartNoAxesCombined, KeyRound, Moon, Plus,
+  Activity, ArrowRight, ChartNoAxesCombined, ExternalLink, KeyRound, Moon, Plus,
   RefreshCw, Search, Settings, Store, Sun, UserRound,
 } from 'lucide-react'
 import type { StoreSummary } from '../../types'
@@ -9,6 +9,7 @@ import { cn } from '../../lib/utils'
 import { WindowControls } from '../layout/WindowControls'
 import { WindowsControls } from '../layout/WindowsControls'
 import { Badge } from '../ui/badge'
+import { toast } from '../ui/use-toast'
 import { Button } from '../ui/button'
 import { Card } from '../ui/card'
 import { Dialog } from '../ui/dialog'
@@ -134,7 +135,7 @@ export function ManagementCenter({
                       <TableHead className="pl-5">店铺 / 分组</TableHead>
                       <TableHead className="w-[19%]">API 授权</TableHead>
                       <TableHead className="w-[19%]">自动跟价</TableHead>
-                      <TableHead className="w-56 text-right pr-5">操作</TableHead>
+                      <TableHead className="w-64 text-right pr-5">操作</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -158,12 +159,27 @@ export function ManagementCenter({
                         <TableCell>
                           <span className="md:hidden block mb-1 text-xs text-muted-foreground">自动跟价</span>
                           {!store.status.is_running ? <Badge dot variant="secondary">已停止</Badge>
-                            : store.status.is_paused ? <Badge dot variant="warning">已暂停</Badge>
+                            : store.status.is_paused ? <Badge dot variant="warning">
+                              {store.status.membership_verification_required ? '等待会员验证' : store.status.verification_required ? '等待网页验证' : '已暂停'}
+                            </Badge>
                               : <Badge dot variant="success">运行中</Badge>}
                         </TableCell>
                         <TableCell className="pr-5 max-md:col-span-2">
                           <div className="flex items-center justify-end gap-2">
                             <Button variant="ghost" size="sm" onClick={() => onEdit(store)}>配置</Button>
+                            <Button variant="outline" size="sm" asChild>
+                              <a href={workspaceHash(store.id)} target="_blank" rel="noopener noreferrer"
+                                title="在浏览器中另开本地工作台" aria-label={`另开 ${store.name} 的本地工作台`}
+                                onClick={event => {
+                                  const app = (window as any).go?.main?.App
+                                  if (!app?.OpenStoreWorkspace) return
+                                  event.preventDefault()
+                                  app.OpenStoreWorkspace(store.id).catch((error: unknown) =>
+                                    toast.error('无法打开工作台', String(error)))
+                                }}>
+                                <ExternalLink />另开
+                              </a>
+                            </Button>
                             <Button size="sm" asChild>
                               <a href={workspaceHash(store.id)}>进入工作台<ArrowRight /></a>
                             </Button>

@@ -29,17 +29,20 @@ import (
 )
 
 type Server struct {
-	cfgMgr      *config.Manager
-	clientPool  *api.ClientPool
-	eng         *engine.Engine
-	db          *db.DB
-	accountMgr  *account.Manager
-	updaterMgr  *updater.Manager
-	mux         *http.ServeMux
-	distFS      fs.FS
-	staticHTML  []byte
-	version     string
-	preferences *workspace.PreferencesStore
+	// Serialize task starts with connection changes and removal across windows.
+	// Do not hold this lock while waiting on the seller API.
+	storeLifecycle sync.Mutex
+	cfgMgr         *config.Manager
+	clientPool     *api.ClientPool
+	eng            *engine.Engine
+	db             *db.DB
+	accountMgr     *account.Manager
+	updaterMgr     *updater.Manager
+	mux            *http.ServeMux
+	distFS         fs.FS
+	staticHTML     []byte
+	version        string
+	preferences    *workspace.PreferencesStore
 }
 
 func NewServer(cfgMgr *config.Manager, clientPool *api.ClientPool, eng *engine.Engine, database *db.DB, accountMgr *account.Manager, updaterMgr *updater.Manager, distFS fs.FS, staticHTML []byte, version string) *Server {
@@ -132,12 +135,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/account/logout", s.handleAccountLogout)
 	s.mux.HandleFunc("/api/account/change-password", s.handleAccountChangePassword)
 	s.mux.HandleFunc("/api/account/refresh", s.handleAccountRefresh)
-	s.mux.HandleFunc("/api/targets/prices", s.singleStore(s.handleTargetPrices))
-	s.mux.HandleFunc("/api/follow/preview", s.singleStore(s.handleFollowPreview))
-	s.mux.HandleFunc("/api/official/offers/all", s.singleStore(s.handleOfficialOffersAll))
 	s.mux.HandleFunc("/api/config", s.singleStore(s.handleConfig))
 	s.mux.HandleFunc("/api/test_auth", s.singleStore(s.handleTestAuth))
 	s.mux.HandleFunc("/api/offers", s.withOverview(s.handleOffers))
+	s.mux.HandleFunc("/api/targets/prices", s.singleStore(s.handleTargetPrices))
 	s.mux.HandleFunc("/api/targets/batch", s.handleBatchTargets)
 	s.mux.HandleFunc("/api/targets", s.withOverview(s.handleTargets))
 	s.mux.HandleFunc("/api/reprice/start", s.singleStore(s.handleRepriceStart))
@@ -154,6 +155,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/stores/sync", s.singleStore(s.handleStoreSync))
 	s.mux.HandleFunc("/api/follow/upload", s.handleFollowUpload)
 	s.mux.HandleFunc("/api/follow/template", s.handleFollowTemplate)
+	s.mux.HandleFunc("/api/follow/preview", s.singleStore(s.handleFollowPreview))
 	s.mux.HandleFunc("/api/follow/start", s.singleStore(s.handleFollowStart))
 	s.mux.HandleFunc("/api/follow/history", s.withOverview(s.handleFollowHistory))
 	s.mux.HandleFunc("/api/logs/stream", s.withOverview(s.handleLogsStream))
@@ -161,6 +163,7 @@ func (s *Server) routes() {
 
 	// Official Takealot Seller API endpoints
 	s.mux.HandleFunc("/api/official/offers", s.singleStore(s.handleOfficialOffers))
+	s.mux.HandleFunc("/api/official/offers/all", s.singleStore(s.handleOfficialOffersAll))
 	s.mux.HandleFunc("/api/official/offers/count", s.withOverview(s.handleOfficialOffersCount))
 	s.mux.HandleFunc("/api/official/offers/single", s.singleStore(s.handleOfficialOfferSingle))
 	s.mux.HandleFunc("/api/official/offers/create", s.singleStore(s.handleOfficialOfferCreate))
@@ -464,7 +467,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, store *db.
 			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "无效店铺配置"})
 			return
 		}
-		updated, err := s.db.UpdateStore(store.ID, func(st *db.Store) error {
+		updated, err := s.updateStore(store.ID, func(st *db.Store) error {
 			if patch.Authorization != nil {
 				st.Authorization = *patch.Authorization
 			}
@@ -495,9 +498,6 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request, store *db.
 			storeError(w, err)
 			return
 		}
-		if s.clientPool != nil {
-			s.clientPool.GetOrCreate(updated.ID, updated.Authorization, updated.ProxyURL)
-		}
 		if s.eng != nil {
 			s.eng.Log("店铺配置已更新", "INFO", updated.ID, updated.Name)
 		}
@@ -512,7 +512,7 @@ func (s *Server) handleTestAuth(w http.ResponseWriter, r *http.Request, store *d
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -520,7 +520,7 @@ func (s *Server) handleTestAuth(w http.ResponseWriter, r *http.Request, store *d
 	storeName, storeID := store.Name, store.ID
 	if res.Success {
 		if seller, err := client.GetSellerInfo(); err == nil && seller != nil && seller.DisplayName != "" {
-			_ = s.db.SetSellerName(store.ID, seller.DisplayName)
+			_ = s.db.SetSellerName(store.ID, store.Authorization, seller.DisplayName)
 		}
 		s.eng.Log(fmt.Sprintf("🔑 店铺 [%s] %s", storeName, res.Message), "SUCCESS", storeID, storeName)
 	} else {
@@ -679,7 +679,7 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request, store *db.
 		jsonResponse(w, http.StatusOK, map[string]any{"success": true, "total": 0, "offers": []OfferViewModel{}, "source": "cache"})
 		return
 	}
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -723,7 +723,7 @@ func (s *Server) handleOffers(w http.ResponseWriter, r *http.Request, store *db.
 	}
 
 	// 从本地 SQLite 重载并组装返回，保证数据完整性
-	var parsed []OfferViewModel
+	parsed := []OfferViewModel{}
 	if s.db != nil {
 		if reloaded, err := s.db.LoadStoreCachedOffers(store.ID); err == nil && len(reloaded) > 0 {
 			parsed = make([]OfferViewModel, 0, len(reloaded))
@@ -818,7 +818,9 @@ func (s *Server) handleRepriceStart(w http.ResponseWriter, r *http.Request, stor
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	s.storeLifecycle.Lock()
 	ok, msg := s.eng.StartReprice(store.ID)
+	s.storeLifecycle.Unlock()
 	jsonResponse(w, http.StatusOK, map[string]any{"success": ok, "message": msg})
 }
 
@@ -845,7 +847,7 @@ func (s *Server) handleRepriceStartAll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !matchesStore(r, "all") {
+	if id, err := requestStoreID(r); err != nil || id != "all" {
 		storeError(w, db.ErrStoreID)
 		return
 	}
@@ -862,7 +864,9 @@ func (s *Server) handleRepriceStartAll(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "请先添加店铺"})
 		return
 	}
+	s.storeLifecycle.Lock()
 	results := s.eng.StartAll()
+	s.storeLifecycle.Unlock()
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "results": results})
 }
 
@@ -871,7 +875,7 @@ func (s *Server) handleRepricePauseAll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !matchesStore(r, "all") {
+	if id, err := requestStoreID(r); err != nil || id != "all" {
 		storeError(w, db.ErrStoreID)
 		return
 	}
@@ -884,7 +888,7 @@ func (s *Server) handleRepriceStopAll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !matchesStore(r, "all") {
+	if id, err := requestStoreID(r); err != nil || id != "all" {
 		storeError(w, db.ErrStoreID)
 		return
 	}
@@ -1066,6 +1070,10 @@ func (s *Server) handleFollowPreview(w http.ResponseWriter, r *http.Request, sto
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "请先导入商品链接"})
 		return
 	}
+	if strings.TrimSpace(store.Authorization) == "" {
+		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "请先配置店铺 API 授权"})
+		return
+	}
 	preview, err := s.eng.PreviewFollowBatch(r.Context(), store.ID, req.Items)
 	if err != nil {
 		jsonResponse(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
@@ -1098,7 +1106,9 @@ func (s *Server) handleFollowStart(w http.ResponseWriter, r *http.Request, store
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	s.storeLifecycle.Lock()
 	ok, msg := s.eng.RunFollowBatch(storeID, req.Items)
+	s.storeLifecycle.Unlock()
 	jsonResponse(w, http.StatusOK, map[string]any{"success": ok, "message": msg})
 }
 
@@ -1167,11 +1177,11 @@ func (s *Server) handleOfficialOffers(w http.ResponseWriter, r *http.Request, st
 	pageSize, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
 	filter := r.URL.Query().Get("filter")
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
-	res, err := client.WithContext(r.Context()).GetOfficialOffers(page, pageSize, filter)
+	res, err := client.GetOfficialOffers(page, pageSize, filter)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -1189,11 +1199,11 @@ func (s *Server) handleOfficialOffersAll(w http.ResponseWriter, r *http.Request,
 		maxItems = 10000
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
-	res, err := client.WithContext(r.Context()).GetAllOfficialOffers(maxItems)
+	res, err := client.GetAllOfficialOffers(maxItems)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -1230,7 +1240,7 @@ func (s *Server) handleOfficialOffersCount(w http.ResponseWriter, r *http.Reques
 			wg.Add(1)
 			go func(store db.Store) {
 				defer wg.Done()
-				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
+				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL).WithContext(r.Context())
 				count, err := client.GetOfficialOffersCount()
 				if err == nil {
 					mu.Lock()
@@ -1244,7 +1254,7 @@ func (s *Server) handleOfficialOffersCount(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1306,7 +1316,7 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 	}
 
 	if len(payload) > 0 {
-		client := s.storeClient(w, store)
+		client := s.storeClient(w, r, store)
 		if client == nil {
 			return
 		}
@@ -1379,7 +1389,7 @@ func (s *Server) handleOfficialSales(w http.ResponseWriter, r *http.Request, sto
 	startDate := r.URL.Query().Get("start_date")
 	endDate := r.URL.Query().Get("end_date")
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1418,7 +1428,7 @@ func (s *Server) handleOfficialSalesSummary(w http.ResponseWriter, r *http.Reque
 			wg.Add(1)
 			go func(store db.Store) {
 				defer wg.Done()
-				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
+				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL).WithContext(r.Context())
 				items, err := client.GetSalesSummary()
 				ch <- result{items: items, err: err}
 			}(st)
@@ -1456,7 +1466,7 @@ func (s *Server) handleOfficialSalesSummary(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1494,7 +1504,7 @@ func (s *Server) handleOfficialSalesOrders(w http.ResponseWriter, r *http.Reques
 			wg.Add(1)
 			go func(store db.Store) {
 				defer wg.Done()
-				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
+				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL).WithContext(r.Context())
 				orders, err := client.GetSalesOrders(startDate, endDate, page, pageSize)
 				if err == nil && orders != nil {
 					mu.Lock()
@@ -1514,7 +1524,7 @@ func (s *Server) handleOfficialSalesOrders(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1540,7 +1550,7 @@ func (s *Server) handleOfficialCustomerInvoices(w http.ResponseWriter, r *http.R
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "order_id is required"})
 		return
 	}
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1591,7 +1601,7 @@ func (s *Server) handleOfficialStockCounts(w http.ResponseWriter, r *http.Reques
 			wg.Add(1)
 			go func(store db.Store) {
 				defer wg.Done()
-				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
+				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL).WithContext(r.Context())
 				counts, err := client.GetStockCounts()
 				if err == nil && counts != nil {
 					mu.Lock()
@@ -1606,7 +1616,7 @@ func (s *Server) handleOfficialStockCounts(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1640,7 +1650,7 @@ func (s *Server) handleOfficialStockHealth(w http.ResponseWriter, r *http.Reques
 			wg.Add(1)
 			go func(store db.Store) {
 				defer wg.Done()
-				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
+				client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL).WithContext(r.Context())
 				health, err := client.GetStockHealthStats()
 				if err == nil && health != nil {
 					mu.Lock()
@@ -1655,7 +1665,7 @@ func (s *Server) handleOfficialStockHealth(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1721,7 +1731,7 @@ func (s *Server) handleOfficialOfferSingle(w http.ResponseWriter, r *http.Reques
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "identifier is required"})
 		return
 	}
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1771,7 +1781,7 @@ func (s *Server) handleOfficialOfferCreate(w http.ResponseWriter, r *http.Reques
 		payload["leadtime_stock"] = req.LeadtimeStock
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1801,7 +1811,7 @@ func (s *Server) handleOfficialOfferStatus(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1838,7 +1848,7 @@ func (s *Server) handleOfficialOfferBatch(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -1851,7 +1861,7 @@ func (s *Server) handleOfficialOfferBatch(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	res, err := client.WithContext(r.Context()).CreateOfficialBatch(req.Offers)
+	res, err := client.CreateOfficialBatch(req.Offers)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -1890,11 +1900,11 @@ func (s *Server) handleOfficialBatchStatus(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
-	res, err := client.WithContext(r.Context()).GetOfficialBatch(batchID)
+	res, err := client.GetOfficialBatch(batchID)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -2009,7 +2019,7 @@ func (s *Server) handleLeadtimeOrders(w http.ResponseWriter, r *http.Request, st
 	resultItems := []LeadtimeOrderItem{}
 
 	// 1. 尝试从 Takealot 官方 API 获取销售订单
-	client := s.storeClient(w, store)
+	client := s.storeClient(w, r, store)
 	if client == nil {
 		return
 	}
@@ -2250,7 +2260,7 @@ func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request, 
 	storeID, storeName := store.ID, store.Name
 	var client *api.Client
 	if req.SellingPrice > 0 || req.WeightKg > 0 || req.LeadtimeStock > 0 {
-		client = s.storeClient(w, store)
+		client = s.storeClient(w, r, store)
 		if client == nil {
 			return
 		}
@@ -2467,13 +2477,13 @@ func (s *Server) handleStoreSync(w http.ResponseWriter, r *http.Request, store *
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "请先配置店铺 API 授权"})
 		return
 	}
-	client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
+	client := s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL).WithContext(r.Context())
 	seller, err := client.GetSellerInfo()
 	if err != nil || seller == nil || seller.DisplayName == "" {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "无法从 Takealot 获取店铺信息，请检查授权凭证"})
 		return
 	}
-	if err := s.db.SetSellerName(store.ID, seller.DisplayName); err != nil {
+	if err := s.db.SetSellerName(store.ID, store.Authorization, seller.DisplayName); err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]string{"error": "无法保存官方店铺名称"})
 		return
 	}

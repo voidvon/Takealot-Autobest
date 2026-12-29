@@ -31,8 +31,11 @@ export function BrowserSessions({ stores, currentStoreId, eligible }: {
   const sellerViewport = useRef<HTMLDivElement>(null)
   const publicViewport = useRef<HTMLDivElement>(null)
   const seen = useRef(new Set<string>())
-  const selected = statuses.find(s => s.store_id === storeId)
-  const pending = statuses.filter(s => s.phase === 'direct_blocked' || (s.enabled && s.phase !== 'ready' && s.phase !== 'disabled'))
+  // Single-store workspaces must never pop up another shop's native views.
+  const visibleStores = stores.filter(store => currentStoreId === 'all' || store.id === currentStoreId)
+  const visibleStatuses = statuses.filter(status => visibleStores.some(store => store.id === status.store_id))
+  const selected = visibleStatuses.find(s => s.store_id === storeId)
+  const pending = visibleStatuses.filter(s => s.phase === 'direct_blocked' || (s.enabled && s.phase !== 'ready' && s.phase !== 'disabled'))
   const desktop = !!bridge()
 
   const refresh = useCallback(async () => {
@@ -54,7 +57,7 @@ export function BrowserSessions({ stores, currentStoreId, eligible }: {
       setStoreId(next.store_id)
       setOpen(true)
     }
-  }, [statuses, open, eligible])
+  }, [statuses, stores, currentStoreId, open, eligible])
 
   useEffect(() => {
     if (open && selected) seen.current.add(`${selected.store_id}:${selected.revision}:${selected.phase}`)
@@ -108,14 +111,14 @@ export function BrowserSessions({ stores, currentStoreId, eligible }: {
     finally { await refresh().catch(() => {}); setBusy(false) }
   }
 
-  if (!desktop || !eligible) return null
+  if (!desktop || !eligible || !visibleStores.length) return null
   return <>
       <Button variant="outline" size="sm"
         className={`h-8 text-xs gap-1.5 shrink-0 ${pending.length ? 'border-amber-500 text-amber-700 bg-amber-50 hover:bg-amber-100 dark:text-amber-300 dark:bg-amber-950 dark:hover:bg-amber-900' : ''}`}
         title={pending.length ? `${pending.length} 个店铺需要检查访问会话` : '在应用内完成网页验证并保持连接'}
         aria-label={pending.length ? `访问会话，${pending.length} 个店铺待验证` : '访问会话'}
         onClick={() => {
-        setStoreId(stores.some(s => s.id === currentStoreId) ? currentStoreId : stores[0]?.id || '')
+        setStoreId(visibleStores[0].id)
         setOpen(true)
       }}><ShieldCheck className="h-3.5 w-3.5" />访问会话
         {!!pending.length && <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-600 px-1 text-[10px] font-semibold text-white">{pending.length}</span>}
@@ -127,12 +130,12 @@ export function BrowserSessions({ stores, currentStoreId, eligible }: {
           <button aria-label="关闭访问会话" className="p-2 rounded-md hover:bg-muted" onClick={close}><X className="w-4 h-4" /></button>
         </div>
         <div className="px-5 py-3 flex items-center gap-3 flex-wrap">
-          <Select value={storeId} open={storeMenuOpen} onOpenChange={setStoreMenuOpen} onValueChange={value => { bridge()?.HideBrowserSession(); setStoreId(value) }} disabled={busy || !stores.length}>
+          <Select value={storeId} open={storeMenuOpen} onOpenChange={setStoreMenuOpen} onValueChange={value => { bridge()?.HideBrowserSession(); setStoreId(value) }} disabled={busy || visibleStores.length === 1}>
             <SelectTrigger aria-label="验证店铺" className="h-8 w-44">
               <SelectValue placeholder="选择店铺" />
             </SelectTrigger>
             <SelectContent className="z-[70]" onEscapeKeyDown={event => event.stopPropagation()}>
-              {stores.map(store => <SelectItem key={store.id} value={store.id}>{store.name}</SelectItem>)}
+              {visibleStores.map(store => <SelectItem key={store.id} value={store.id}>{store.name}</SelectItem>)}
             </SelectContent>
           </Select>
           <div className="flex-1" />

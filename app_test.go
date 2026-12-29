@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,5 +36,22 @@ func TestSaveLogExport(t *testing.T) {
 				t.Fatalf("export error was lost: %q, %v", saved, err)
 			}
 		})
+	}
+}
+
+func TestStoreWorkspaceURL(t *testing.T) {
+	const local = "http://127.0.0.1:19376"
+	for _, id := range []string{"shop-a", "旧店/分组?#%", "x/../../test"} {
+		u, err := url.Parse(storeWorkspaceURL(local, id))
+		if err != nil || u.Scheme+"://"+u.Host != local || u.Path != "/" || u.RawQuery != "" {
+			t.Fatalf("invalid local workspace URL for %q: %v %v", id, u, err)
+		}
+		parts := strings.Split(u.EscapedFragment(), "/")
+		if len(parts) != 4 || parts[1] != "stores" || parts[3] != "dashboard" {
+			t.Fatalf("unexpected workspace route: %v", parts)
+		}
+		if got, err := url.PathUnescape(parts[2]); err != nil || got != id {
+			t.Fatalf("wrong store %q for %q", got, id)
+		}
 	}
 }

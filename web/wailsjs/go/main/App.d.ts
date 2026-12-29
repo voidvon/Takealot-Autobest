@@ -12,6 +12,8 @@ export function ExportLogs(arg1:string):Promise<string>;
 
 export function HideBrowserSession():Promise<void>;
 
+export function OpenStoreWorkspace(arg1:string):Promise<void>;
+
 export function ReloadBrowserSession(arg1:string,arg2:string):Promise<void>;
 
 export function ShowBrowserSession(arg1:string,arg2:string,arg3:browsersession.Bounds):Promise<void>;
