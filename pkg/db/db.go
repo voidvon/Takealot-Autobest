@@ -30,6 +30,9 @@ type Store struct {
 	MaxFetchOffers    int     `json:"max_fetch_offers"`
 	MinPriceRatio     float64 `json:"min_price_ratio"` // Deprecated: floors are explicitly configured per variant.
 	ProxyURL          string  `json:"proxy_url"`
+	ProxyNodeID       string  `json:"proxy_node_id"`
+	AntProfileID      string  `json:"ant_profile_id"`
+	AntLaunchCode     string  `json:"ant_launch_code"`
 	CreatedAt         string  `json:"created_at"`
 	UpdatedAt         string  `json:"updated_at"`
 }
@@ -247,7 +250,7 @@ func (d *DB) migrate() error {
 	}
 
 	// 不重建店铺表或修改原来的名称、ID 和业务关联。
-	for _, column := range []string{"group_name", "seller_name", "proxy_url"} {
+	for _, column := range []string{"group_name", "seller_name", "proxy_url", "proxy_node_id", "ant_profile_id", "ant_launch_code"} {
 		if !columnExists(d.conn, "stores", column) {
 			if _, err := d.conn.Exec("ALTER TABLE stores ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''"); err != nil {
 				return err
@@ -473,13 +476,14 @@ func (d *DB) migrate() error {
 
 const storeFields = `id, name, group_name, seller_name, authorization, is_active, price_decrease_step, price_increase_step,
 	rrp_percentage, interval_minutes, bulk_stock, max_fetch_offers, COALESCE(min_price_ratio, 2.0), COALESCE(proxy_url, ''),
+	COALESCE(proxy_node_id, ''), COALESCE(ant_profile_id, ''), COALESCE(ant_launch_code, ''),
 	datetime(created_at, 'localtime'), datetime(updated_at, 'localtime')`
 
 func scanStore(row interface{ Scan(...any) error }) (*Store, error) {
 	var s Store
 	if err := row.Scan(&s.ID, &s.Name, &s.Group, &s.SellerName, &s.Authorization, &s.IsActive,
 		&s.PriceDecreaseStep, &s.PriceIncreaseStep, &s.RRPPercentage, &s.IntervalMinutes, &s.BulkStock,
-		&s.MaxFetchOffers, &s.MinPriceRatio, &s.ProxyURL, &s.CreatedAt, &s.UpdatedAt); err != nil {
+		&s.MaxFetchOffers, &s.MinPriceRatio, &s.ProxyURL, &s.ProxyNodeID, &s.AntProfileID, &s.AntLaunchCode, &s.CreatedAt, &s.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if s.MinPriceRatio <= 0 {
@@ -558,8 +562,9 @@ func (s *Store) applyDefaults() {
 func (d *DB) saveStore(s Store, createOnly bool) error {
 	query := `INSERT INTO stores (
 		id, name, group_name, seller_name, authorization, is_active, price_decrease_step, price_increase_step,
-		rrp_percentage, interval_minutes, bulk_stock, max_fetch_offers, min_price_ratio, proxy_url, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'))`
+		rrp_percentage, interval_minutes, bulk_stock, max_fetch_offers, min_price_ratio, proxy_url, proxy_node_id,
+		ant_profile_id, ant_launch_code, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'))`
 	if !createOnly {
 		query += ` ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
@@ -575,10 +580,13 @@ func (d *DB) saveStore(s Store, createOnly bool) error {
 			max_fetch_offers = excluded.max_fetch_offers,
 			min_price_ratio = excluded.min_price_ratio,
 			proxy_url = excluded.proxy_url,
+			proxy_node_id = excluded.proxy_node_id,
+			ant_profile_id = excluded.ant_profile_id,
+			ant_launch_code = excluded.ant_launch_code,
 			updated_at = datetime('now', 'localtime')`
 	}
 	_, err := d.conn.Exec(query, s.ID, s.Name, s.Group, s.SellerName, s.Authorization, s.IsActive, s.PriceDecreaseStep, s.PriceIncreaseStep,
-		s.RRPPercentage, s.IntervalMinutes, s.BulkStock, s.MaxFetchOffers, s.MinPriceRatio, s.ProxyURL)
+		s.RRPPercentage, s.IntervalMinutes, s.BulkStock, s.MaxFetchOffers, s.MinPriceRatio, s.ProxyURL, s.ProxyNodeID, s.AntProfileID, s.AntLaunchCode)
 	return err
 }
 

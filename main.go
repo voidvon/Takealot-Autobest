@@ -19,8 +19,10 @@ import (
 
 	"context"
 	"takealot/pkg/account"
+	"takealot/pkg/antbrowser"
 	"takealot/pkg/api"
 	"takealot/pkg/engine"
+	"takealot/pkg/proxypool"
 	"takealot/pkg/reporter"
 	"takealot/pkg/server"
 	"takealot/pkg/updater"
@@ -187,14 +189,52 @@ func run() error {
 		return fmt.Errorf("读取界面配置失败: %w", err)
 	}
 	srv.SetPreferences(preferences)
+	antMgr, err := antbrowser.NewManager(layout.Root)
+	if err != nil {
+		return fmt.Errorf("初始化指纹浏览器配置失败: %w", err)
+	}
+	defer antMgr.Close()
+	proxyPoolMgr, err := proxypool.NewManager(layout.Root)
+	if err != nil {
+		return fmt.Errorf("初始化代理池配置失败: %w", err)
+	}
+	defer proxyPoolMgr.Close()
+	antMgr.SetProxyResolver(proxyPoolMgr.ResolveStoreProxy, proxyPoolMgr.StoreProxyLabel)
+	srv.SetAntBrowser(antMgr)
+	srv.SetProxyPool(proxyPoolMgr)
 	app := NewApp()
+	app.antBrowser = antMgr
+	app.proxyPool = proxyPoolMgr
 	if err := app.configureBrowserSessions(layout.BrowserSessions(), database, eng, accountMgr); err != nil {
 		return fmt.Errorf("初始化访问会话失败: %w", err)
 	}
-	clientPool.SetRequestTransport(app.browserSessions.Do)
+	antTransport := antbrowser.NewTransport(
+		antMgr,
+		func(storeID string) (antbrowser.StoreRef, error) {
+			st, err := database.GetStore(storeID)
+			if err != nil {
+				return antbrowser.StoreRef{}, err
+			}
+			return antbrowser.StoreRef{
+				ID:            st.ID,
+				Name:          st.Name,
+				Group:         st.Group,
+				ProxyURL:      st.ProxyURL,
+				ProxyNodeID:   st.ProxyNodeID,
+				AntProfileID:  st.AntProfileID,
+				AntLaunchCode: st.AntLaunchCode,
+			}, nil
+		},
+		database.SetStoreAntBrowserBinding,
+		eng.SetVerificationRequired,
+		app.browserSessions.Do,
+	)
+	srv.SetAntBrowserTransport(antTransport)
+	clientPool.SetRequestTransport(antTransport.Do)
 
 	url := "http://" + listener.Addr().String()
 	app.localURL = url
+	srv.SetLocalURL(url)
 	httpServer := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	defer httpServer.Close()
 	go func() {

@@ -8,6 +8,8 @@ import { Badge } from '../ui/badge'
 import { Switch } from '../ui/switch'
 import { Dialog, DialogFooter } from '../ui/dialog'
 import { toast } from '../ui/use-toast'
+import { AntBrowserStoreCard } from '../antbrowser/AntBrowserStoreCard'
+import { AntBrowserSettingsPanel } from '../antbrowser/AntBrowserSettingsPanel'
 import {
   Key,
   Sliders,
@@ -22,6 +24,7 @@ import {
 
 interface SettingsTabProps {
   currentStore?: Store
+  standaloneInstance?: boolean
   onRefreshStores: () => Promise<void>
   onOpenAddStore?: () => void
   version?: string
@@ -32,6 +35,7 @@ interface SettingsTabProps {
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   currentStore,
+  standaloneInstance = false,
   onRefreshStores,
   onOpenAddStore,
   version,
@@ -150,7 +154,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       const res = await api.deleteStore(store.id)
       if (res.success) {
         toast.success('店铺已成功删除', store.name)
-        window.location.hash = '#/'
+        if (!standaloneInstance) {
+          window.location.hash = '#/'
+        }
       }
     } catch (err: any) {
       if (api.signal.aborted) return
@@ -235,10 +241,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             {currentStore ? '管理当前店铺的 API 授权、独立代理与跟价规则。' : '请从管理中心进入单店工作台以修改店铺参数。'}
           </p>
         </div>
-        <Button onClick={openAddModal} className="gap-2 shadow-xs shrink-0 h-9 text-xs">
-          <Plus className="h-4 w-4" />
-          <span>添加新店铺</span>
-        </Button>
+        {!currentStore && onOpenAddStore && (
+          <Button onClick={openAddModal} className="gap-2 shadow-xs shrink-0 h-9 text-xs">
+            <Plus className="h-4 w-4" />
+            <span>添加新店铺</span>
+          </Button>
+        )}
       </div>
 
       {currentStore && (
@@ -251,7 +259,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <Button variant="ghost" size="sm" onClick={onRefreshStores}><RefreshCw />刷新配置</Button>
             </div>
             <CardDescription>
-              {currentStore.group || '未分组'} · {currentStore.proxy_url ? '独立代理' : '直连'}
+              {currentStore.group || '未分组'} · {currentStore.proxy_node_id ? '代理池节点 (sing-box)' : currentStore.proxy_url ? '独立代理' : '直连'}
               {currentStore.seller_name && ` · 官方名称 ${currentStore.seller_name}`}
             </CardDescription>
           </CardHeader>
@@ -268,6 +276,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <Button variant="ghost" size="sm" onClick={() => handleDeleteStore(currentStore)}
                   className="text-destructive"><Trash2 />删除</Button>
             </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {currentStore && (
+        <AntBrowserStoreCard store={currentStore} onRefreshStores={onRefreshStores} />
+      )}
+
+      {!currentStore && (
+        <Card className="border-border shadow-xs">
+          <CardContent className="p-4 sm:p-6">
+            <AntBrowserSettingsPanel />
           </CardContent>
         </Card>
       )}

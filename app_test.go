@@ -1,12 +1,21 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
+
+	"takealot/pkg/antbrowser"
+	"takealot/pkg/browsersession"
+	"takealot/pkg/db"
 )
 
 func TestSaveLogExport(t *testing.T) {
@@ -53,5 +62,108 @@ func TestStoreWorkspaceURL(t *testing.T) {
 		if got, err := url.PathUnescape(parts[2]); err != nil || got != id {
 			t.Fatalf("wrong store %q for %q", got, id)
 		}
+	}
+}
+
+func buildFakeAppChromium(t *testing.T, argsFile string) string {
+	t.Helper()
+	srcDir := t.TempDir()
+	srcPath := filepath.Join(srcDir, "main.go")
+	src := `package main
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+)
+func main() {
+	var port string
+	for _, a := range os.Args[1:] {
+		if v, ok := strings.CutPrefix(a, "--remote-debugging-port="); ok {
+			port = v
+		}
+	}
+	raw, _ := json.Marshal(os.Args[1:])
+	_ = os.WriteFile(` + "`" + argsFile + "`" + `, raw, 0600)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"webSocketDebuggerUrl": "ws://127.0.0.1:" + port + "/devtools/browser/fake",
+		})
+	})
+	srv := &http.Server{Addr: "127.0.0.1:" + port, Handler: mux}
+	go srv.ListenAndServe()
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
+	<-ch
+	_ = srv.Close()
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	binName := "chrome"
+	if runtime.GOOS == "windows" {
+		binName = "chrome.exe"
+	}
+	outPath := filepath.Join(srcDir, binName)
+	cmd := exec.Command("go", "build", "-o", outPath, srcPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fake chromium: %v\n%s", err, string(out))
+	}
+	return outPath
+}
+
+func TestOpenStoreWorkspaceLaunchesDedicatedEmbeddedInstance(t *testing.T) {
+	tmp := t.TempDir()
+	argsFile := filepath.Join(tmp, "args.json")
+	fakeChrome := buildFakeAppChromium(t, argsFile)
+
+	database, err := db.New(filepath.Join(tmp, "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.CreateStore(db.Store{ID: "shop-a", Name: "Shop A"}); err != nil {
+		t.Fatal(err)
+	}
+	antMgr, err := antbrowser.NewManager(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer antMgr.Close()
+	if _, err := antMgr.UpdateConfig(antbrowser.ConfigPatch{ChromePath: &fakeChrome}); err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := browsersession.New(filepath.Join(tmp, "sessions"), browsersession.NewNativeDriver(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &App{
+		ctx:             context.Background(),
+		localURL:        "http://127.0.0.1:19376",
+		database:        database,
+		browserSessions: sessions,
+		antBrowser:      antMgr,
+	}
+	if err := app.OpenStoreWorkspace("shop-a"); err != nil {
+		t.Fatalf("OpenStoreWorkspace failed: %v", err)
+	}
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read args file: %v", err)
+	}
+	var launchedArgs []string
+	if err := json.Unmarshal(raw, &launchedArgs); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(launchedArgs, "http://127.0.0.1:19376/#/stores/shop-a/dashboard") || !slices.Contains(launchedArgs, antbrowser.DefaultSellerURL) {
+		t.Fatalf("missing startup URLs in launched args: %+v", launchedArgs)
+	}
+	stored, err := database.GetStore("shop-a")
+	if err != nil || stored.AntProfileID != antbrowser.EmbeddedProfileID("shop-a") {
+		t.Fatalf("store binding not persisted: %+v %v", stored, err)
 	}
 }

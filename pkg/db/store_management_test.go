@@ -209,3 +209,40 @@ func TestStoreDeleteRollsBackOnFailedCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreAntBrowserBindingUniqueness(t *testing.T) {
+	d, err := New(filepath.Join(t.TempDir(), "ant-binding.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.CreateStore(Store{ID: "a", Name: "Store A"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateStore(Store{ID: "b", Name: "Store B"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetStoreAntBrowserBinding("a", "prof-1", "TA_AAA"); err != nil {
+		t.Fatal(err)
+	}
+	// Another store cannot bind the same Ant Browser profile.
+	if err := d.SetStoreAntBrowserBinding("b", "prof-1", "TA_AAA"); err != ErrAntProfileBound {
+		t.Fatalf("expected ErrAntProfileBound, got %v", err)
+	}
+	// Partial store update must keep Ant Browser binding intact.
+	updated, err := d.UpdateStore("a", func(st *Store) error {
+		st.Group = "Home"
+		st.AntProfileID = "hijacked"
+		return nil
+	})
+	if err != nil || updated.AntProfileID != "prof-1" || updated.AntLaunchCode != "TA_AAA" {
+		t.Fatalf("partial edit corrupted ant binding: %+v %v", updated, err)
+	}
+	// Unbinding store A allows store B to claim prof-1.
+	if err := d.SetStoreAntBrowserBinding("a", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetStoreAntBrowserBinding("b", "prof-1", "TA_AAA"); err != nil {
+		t.Fatalf("expected store B to bind after A unbound: %v", err)
+	}
+}

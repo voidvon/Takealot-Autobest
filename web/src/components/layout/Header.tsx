@@ -1,11 +1,10 @@
 import type { ReactNode } from 'react'
 import type { EngineStatus, StoreSummary } from '../../types'
-import { StoreSwitcher } from './StoreSwitcher'
 import { WindowControls } from './WindowControls'
 import { WindowsControls } from './WindowsControls'
 import { Button } from '../ui/button'
 import { Badge } from '../ui/badge'
-import { ArrowLeft, Play, Pause, Square, Sparkles, Plus } from 'lucide-react'
+import { ArrowLeft, Play, Pause, Square, Sparkles, Store as StoreIcon, Globe } from 'lucide-react'
 import { formatMinutesSeconds } from '../../lib/countdown'
 
 interface HeaderProps {
@@ -17,10 +16,7 @@ interface HeaderProps {
   loadingAction: boolean
   stores?: StoreSummary[]
   currentStoreId?: string
-  onSelectStore?: (storeId: string) => void
-  onOpenAddStore?: () => void
-  onStartAllReprice?: () => void
-  onStopAllReprice?: () => void
+  standaloneInstance?: boolean
   updateInfo?: import('../../types').UpdateInfo | null
   onOpenUpdate?: () => void
   sessionControl?: ReactNode
@@ -35,16 +31,15 @@ export const Header: React.FC<HeaderProps> = ({
   loadingAction,
   stores = [],
   currentStoreId = '',
-  onSelectStore,
-  onOpenAddStore,
-  onStartAllReprice,
-  onStopAllReprice,
+  standaloneInstance = false,
   updateInfo,
   onOpenUpdate,
   sessionControl,
 }) => {
-
   const overview = currentStoreId === 'all'
+  const currentStore = stores.find((s) => s.id === currentStoreId)
+  const isRunningActive = status.is_running && !status.is_paused
+
   const handleDoubleClick = () => {
     const rt = (window as any).runtime
     if (typeof rt?.WindowToggleMaximise === 'function') {
@@ -58,8 +53,8 @@ export const Header: React.FC<HeaderProps> = ({
       style={{ '--wails-draggable': 'drag', WebkitAppRegion: 'drag' } as React.CSSProperties}
       onDoubleClick={handleDoubleClick}
     >
-      <div className="flex h-14 items-center justify-between px-4 sm:px-6">
-        {/* Brand & Workspace info */}
+      <div className="flex h-14 items-center justify-between px-4 sm:px-6 gap-2">
+        {/* Brand & Single-Store Identity */}
         <div
           className="flex items-center gap-2 min-w-0"
           style={{ '--wails-draggable': 'no-drag', WebkitAppRegion: 'no-drag' } as React.CSSProperties}
@@ -67,17 +62,39 @@ export const Header: React.FC<HeaderProps> = ({
           {/* In-page Window Controls (Traffic Lights) */}
           <WindowControls />
 
-          <Button asChild variant="ghost" size="sm" className="px-2" title="返回全部 Takealot" aria-label="返回全部 Takealot">
-            <a href="#/"><ArrowLeft /><span className="hidden sm:inline">返回全部 Takealot</span></a>
-          </Button>
+          {!standaloneInstance && (
+            <Button asChild variant="ghost" size="sm" className="h-8 px-2 text-xs" title="返回管理中心" aria-label="返回管理中心">
+              <a href="#/"><ArrowLeft className="h-3.5 w-3.5" /><span className="hidden sm:inline">管理中心</span></a>
+            </Button>
+          )}
+
           <div className="flex items-center gap-2 min-w-0">
-            <h1 className="font-semibold text-sm text-foreground tracking-tight hidden 2xl:inline truncate">
-              Takealot 掌柜
-            </h1>
+            <div
+              className="inline-flex h-8 items-center gap-2 rounded-md border border-border/80 bg-muted/40 px-2.5 text-xs min-w-0 max-w-[260px]"
+              title={currentStore ? `${currentStore.name} · ${currentStore.group || '未分组'} · ${currentStore.id}` : '跨店汇总'}
+            >
+              {overview ? (
+                <Globe className="h-3.5 w-3.5 shrink-0 text-primary" />
+              ) : (
+                <StoreIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+              )}
+              <span className="truncate font-medium text-foreground">
+                {overview ? `跨店汇总 (${stores.length})` : (currentStore?.name || currentStoreId)}
+              </span>
+              {!overview && currentStore?.group && (
+                <span className="hidden md:inline truncate text-[11px] text-muted-foreground border-l border-border/70 pl-2">
+                  {currentStore.group}
+                </span>
+              )}
+              {isRunningActive && (
+                <span className="flex h-2 w-2 shrink-0 rounded-full bg-emerald-500 ring-2 ring-emerald-500/20" />
+              )}
+            </div>
+
             <Badge
               variant="secondary"
               onClick={onOpenUpdate}
-              className="hidden lg:inline-flex text-[10px] font-mono px-1.5 h-4.5 shrink-0 cursor-pointer hover:bg-muted/80 transition-colors"
+              className="hidden lg:inline-flex text-[10px] font-mono px-1.5 h-5 shrink-0 cursor-pointer hover:bg-muted/80 transition-colors"
               title="点击查看更新"
             >
               v{version}
@@ -94,25 +111,6 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
           </div>
-
-          {/* Multi-Store Switcher */}
-          {onSelectStore && onOpenAddStore && (
-            <div className="pl-1 sm:pl-2 sm:border-l sm:border-border/60 min-w-0">
-              <StoreSwitcher
-                stores={stores}
-                currentStoreId={currentStoreId}
-                onSelectStore={onSelectStore}
-                onOpenAddStore={onOpenAddStore}
-                onStartAllReprice={onStartAllReprice}
-                onStopAllReprice={onStopAllReprice}
-              />
-            </div>
-          )}
-          {stores.length === 0 && onOpenAddStore && (
-            <Button variant="outline" size="sm" onClick={onOpenAddStore} className="gap-1.5 text-xs h-8">
-              <Plus className="h-3.5 w-3.5" />添加店铺
-            </Button>
-          )}
         </div>
 
         {/* Engine Live Metrics & Controls */}
@@ -126,15 +124,15 @@ export const Header: React.FC<HeaderProps> = ({
             <div className="flex items-center gap-1.5">
               <span className="text-muted-foreground text-[11px]">引擎态势:</span>
               {!status.is_running ? (
-                <Badge variant="secondary" dot className="text-[10px] h-4.5">
+                <Badge variant="secondary" dot className="text-[10px] h-5">
                   已停止
                 </Badge>
               ) : status.is_paused ? (
-                <Badge variant="warning" dot className="text-[10px] h-4.5">
+                <Badge variant="warning" dot className="text-[10px] h-5">
                   {status.membership_verification_required ? '等待会员验证' : status.verification_required ? '等待验证' : '已暂停'}
                 </Badge>
               ) : (
-                <Badge variant="success" dot className="text-[10px] h-4.5">
+                <Badge variant="success" dot className="text-[10px] h-5">
                   {status.next_run_time ? '等待下轮' : '巡检中'}
                 </Badge>
               )}

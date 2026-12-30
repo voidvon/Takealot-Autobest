@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"takealot/pkg/account"
+	"takealot/pkg/antbrowser"
 	"takealot/pkg/browsersession"
 	"takealot/pkg/db"
 	"takealot/pkg/engine"
+	"takealot/pkg/proxypool"
 	"time"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -19,6 +20,8 @@ type App struct {
 	ctx             context.Context
 	localURL        string
 	browserSessions *browsersession.Manager
+	antBrowser      *antbrowser.Manager
+	proxyPool       *proxypool.Manager
 	database        *db.DB
 	engine          *engine.Engine
 	account         *account.Manager
@@ -43,10 +46,16 @@ func (a *App) shutdown(ctx context.Context) {
 	if a.browserSessions != nil {
 		a.browserSessions.Close()
 	}
+	if a.antBrowser != nil {
+		a.antBrowser.Close()
+	}
+	if a.proxyPool != nil {
+		a.proxyPool.Close()
+	}
 }
 
-// OpenStoreWorkspace opens only this instance's local console. The desktop
-// caller supplies a store ID, never a destination URL or seller credentials.
+// OpenStoreWorkspace launches this store's dedicated 1:1 fingerprint browser
+// instance instead of opening a shared system browser tab.
 func (a *App) OpenStoreWorkspace(storeID string) error {
 	if a.localURL == "" || storeID == "" || storeID == "all" {
 		return fmt.Errorf("请选择有效的店铺")
@@ -55,12 +64,25 @@ func (a *App) OpenStoreWorkspace(storeID string) error {
 	if err != nil {
 		return err
 	}
-	wailsruntime.BrowserOpenURL(a.ctx, storeWorkspaceURL(a.localURL, store.ID))
-	return nil
+	if a.antBrowser == nil {
+		return fmt.Errorf("指纹浏览器服务尚未就绪")
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 45*time.Second)
+	defer cancel()
+	_, err = a.antBrowser.LaunchStore(ctx, antbrowser.StoreRef{
+		ID:            store.ID,
+		Name:          store.Name,
+		Group:         store.Group,
+		ProxyURL:      store.ProxyURL,
+		ProxyNodeID:   store.ProxyNodeID,
+		AntProfileID:  store.AntProfileID,
+		AntLaunchCode: store.AntLaunchCode,
+	}, a.localURL, "default", a.database.SetStoreAntBrowserBinding)
+	return err
 }
 
 func storeWorkspaceURL(localURL, storeID string) string {
-	return localURL + "/#/stores/" + url.PathEscape(storeID) + "/dashboard"
+	return antbrowser.StoreWorkspaceURL(localURL, storeID)
 }
 
 // ExportLogs opens a native save dialog because embedded webviews do not

@@ -20,10 +20,12 @@ import (
 	"net"
 	"net/url"
 	"takealot/pkg/account"
+	"takealot/pkg/antbrowser"
 	"takealot/pkg/api"
 	"takealot/pkg/config"
 	"takealot/pkg/db"
 	"takealot/pkg/engine"
+	"takealot/pkg/proxypool"
 	"takealot/pkg/updater"
 	"takealot/pkg/workspace"
 )
@@ -43,6 +45,10 @@ type Server struct {
 	staticHTML     []byte
 	version        string
 	preferences    *workspace.PreferencesStore
+	antBrowser     *antbrowser.Manager
+	antTransport   *antbrowser.Transport
+	proxyPool      *proxypool.Manager
+	localURL       string
 }
 
 func NewServer(cfgMgr *config.Manager, clientPool *api.ClientPool, eng *engine.Engine, database *db.DB, accountMgr *account.Manager, updaterMgr *updater.Manager, distFS fs.FS, staticHTML []byte, version string) *Server {
@@ -153,6 +159,24 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/stores/detail", s.singleStore(s.handleStoreDetail))
 	s.mux.HandleFunc("/api/stores/test", s.handleStoreTest)
 	s.mux.HandleFunc("/api/stores/sync", s.singleStore(s.handleStoreSync))
+	s.mux.HandleFunc("/api/antbrowser/config", s.handleAntBrowserConfig)
+	s.mux.HandleFunc("/api/antbrowser/test", s.handleAntBrowserTest)
+	s.mux.HandleFunc("/api/antbrowser/status", s.handleAntBrowserStatus)
+	s.mux.HandleFunc("/api/antbrowser/kernel", s.handleAntBrowserKernel)
+	s.mux.HandleFunc("/api/antbrowser/kernel/download", s.handleAntBrowserKernelDownload)
+	s.mux.HandleFunc("/api/antbrowser/launch", s.singleStore(s.handleAntBrowserLaunch))
+	s.mux.HandleFunc("/api/antbrowser/stop", s.singleStore(s.handleAntBrowserStop))
+	s.mux.HandleFunc("/api/antbrowser/verify", s.singleStore(s.handleAntBrowserVerify))
+	s.mux.HandleFunc("/api/antbrowser/check-ip", s.singleStore(s.handleAntBrowserCheckIP))
+	s.mux.HandleFunc("/api/proxypool/status", s.handleProxyPoolStatus)
+	s.mux.HandleFunc("/api/proxypool/config", s.handleProxyPoolConfig)
+	s.mux.HandleFunc("/api/proxypool/kernel", s.handleProxyPoolKernel)
+	s.mux.HandleFunc("/api/proxypool/kernel/download", s.handleProxyPoolKernelDownload)
+	s.mux.HandleFunc("/api/proxypool/subscriptions/import", s.handleProxyPoolSubscriptionImport)
+	s.mux.HandleFunc("/api/proxypool/subscriptions/refresh", s.handleProxyPoolSubscriptionRefresh)
+	s.mux.HandleFunc("/api/proxypool/subscriptions", s.handleProxyPoolSubscriptions)
+	s.mux.HandleFunc("/api/proxypool/nodes/test", s.handleProxyPoolNodesTest)
+	s.mux.HandleFunc("/api/proxypool/nodes", s.handleProxyPoolNodes)
 	s.mux.HandleFunc("/api/follow/upload", s.handleFollowUpload)
 	s.mux.HandleFunc("/api/follow/template", s.handleFollowTemplate)
 	s.mux.HandleFunc("/api/follow/preview", s.singleStore(s.handleFollowPreview))

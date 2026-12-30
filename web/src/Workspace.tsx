@@ -1,4 +1,5 @@
 import { BrowserSessions } from './components/session/BrowserSessions'
+import { AntBrowserHeaderButton } from './components/antbrowser/AntBrowserHeaderButton'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api as management } from './api/client'
 import { useWorkspaceApi } from './api/workspace'
@@ -37,6 +38,15 @@ export default function Workspace({
   const currentStoreId = api.storeId
   const summary = stores.find(row => row.id === currentStoreId)
   const chooseStore = api.overview && (activeTab === 'catalog' || activeTab === 'follow')
+  const isStandaloneInstance = !api.overview
+    && !(window as any).go?.main?.App
+    && (() => {
+      try {
+        return sessionStorage.getItem('takealot_management_host') !== '1'
+      } catch {
+        return true
+      }
+    })()
   useEffect(() => {
     const original = document.title
     document.title = summary ? `${summary.name} · 工作台 · Takealot` : '跨店汇总 · Takealot'
@@ -72,7 +82,6 @@ export default function Workspace({
   }
 
   const handleSelectTab = (tab: TabId) => { if (!api.signal.aborted) window.location.hash = workspaceHash(currentStoreId, tab) }
-  const handleSelectStore = (id: string) => { window.location.hash = workspaceHash(id, activeTab) }
 
   // Engine status
   const [status, setStatus] = useState<EngineStatus>({
@@ -160,23 +169,29 @@ export default function Workspace({
 
   return (
     <>
-      {/* Top Header with Store Switcher & Engine Actions */}
+      {/* Top Header with Single-Store Identity & Engine Actions */}
       <Header
         version={version}
         status={status}
-        sessionControl={<BrowserSessions stores={stores} currentStoreId={currentStoreId} eligible={!!accountStatus?.eligible} />}
+        standaloneInstance={isStandaloneInstance}
+        sessionControl={
+          <>
+            <AntBrowserHeaderButton
+              storeName={summary?.name}
+              eligible={!!accountStatus?.eligible}
+              standaloneInstance={isStandaloneInstance}
+            />
+            <BrowserSessions stores={stores} currentStoreId={currentStoreId} eligible={!!accountStatus?.eligible} />
+          </>
+        }
         onStartReprice={() => control('start')}
         onPauseReprice={() => control('pause')}
         onStopReprice={() => control('stop')}
         loadingAction={loadingAction}
         stores={stores}
         currentStoreId={currentStoreId}
-        onSelectStore={handleSelectStore}
-        onOpenAddStore={onCreate}
         updateInfo={updateInfo}
         onOpenUpdate={onOpenUpdate}
-        onStartAllReprice={() => control('start', true)}
-        onStopAllReprice={() => control('stop', true)}
       />
 
       {/* Main Layout: Sidebar + Tab Content */}
@@ -235,8 +250,9 @@ export default function Workspace({
           {activeTab === 'settings' && (!needsDetail || currentStore) && (
             <SettingsTab
               currentStore={currentStore}
+              standaloneInstance={isStandaloneInstance}
               onRefreshStores={loadStores}
-              onOpenAddStore={onCreate}
+              onOpenAddStore={api.overview ? onCreate : undefined}
               version={version}
               updateInfo={updateInfo}
               onOpenUpdate={onOpenUpdate}

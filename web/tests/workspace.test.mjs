@@ -156,3 +156,21 @@ test('variant prices, follow preview and stock batches retain their owner', asyn
   ])
   assert.deepEqual(calls[3].body.items, prices)
 })
+
+test('ant browser launch, stop and verify enforce single-store scope', async t => {
+  const calls = observe(t)
+  const a = workspace('a').client
+  const overview = workspace('all').client
+  assert.throws(() => overview.launchAntBrowser())
+  assert.throws(() => overview.stopAntBrowser())
+  assert.throws(() => overview.verifyAntBrowser())
+  await a.launchAntBrowser('seller')
+  await a.verifyAntBrowser()
+  await a.stopAntBrowser()
+  assert.deepEqual(calls.map(({ url, id }) => [url, id]), [
+    ['/api/antbrowser/launch', 'a'],
+    ['/api/antbrowser/verify', 'a'],
+    ['/api/antbrowser/stop', 'a'],
+  ])
+  assert.deepEqual(calls[0].body, { target: 'seller' })
+})

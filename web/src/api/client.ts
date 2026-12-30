@@ -20,6 +20,18 @@ import type {
   AccountStatus,
   UpdateInfo,
   UpdateProgress,
+  AntBrowserConfig,
+  AntBrowserConfigPatch,
+  AntBrowserKernelStatus,
+  AntBrowserTestResult,
+  AntBrowserStatusSnapshot,
+  AntBrowserLaunchResult,
+  AntBrowserLaunchTarget,
+  StoreIPCheckResult,
+  ProxyPoolStatus,
+  SingBoxKernelStatus,
+  ProxyImportResult,
+  ProxyNodeTestResult,
 } from '../types'
 
 async function fetchResponse(url: string, options?: RequestInit, storeId?: string) {
@@ -118,6 +130,88 @@ export const api = {
       body: JSON.stringify(payload || {}),
     }),
   getUpdateProgress: () => send<UpdateProgress>('/api/updater/progress'),
+
+  // Ant Browser Integration
+  getAntBrowserConfig: (signal?: AbortSignal) =>
+    send<{ success: boolean; config: AntBrowserConfig }>('/api/antbrowser/config', { signal }),
+  updateAntBrowserConfig: (patch: AntBrowserConfigPatch) =>
+    send<{ success: boolean; config: AntBrowserConfig }>('/api/antbrowser/config', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  testAntBrowser: (patch?: AntBrowserConfigPatch) =>
+    send<AntBrowserTestResult>('/api/antbrowser/test', {
+      method: 'POST',
+      body: JSON.stringify(patch ?? {}),
+    }),
+  getAntBrowserStatus: (signal?: AbortSignal) =>
+    send<AntBrowserStatusSnapshot>('/api/antbrowser/status', { signal }),
+  getAntBrowserKernel: (signal?: AbortSignal) =>
+    send<AntBrowserKernelStatus>('/api/antbrowser/kernel', { signal }),
+  downloadAntBrowserKernel: (payload?: { proxy?: boolean; download_url?: string }) =>
+    send<{ success: boolean; kernel: AntBrowserKernelStatus }>('/api/antbrowser/kernel/download', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  launchAntBrowser: (storeId: string, target: AntBrowserLaunchTarget = 'default') =>
+    send<{ success: boolean; result: AntBrowserLaunchResult }>('/api/antbrowser/launch', {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }, storeId),
+  stopAntBrowser: (storeId: string) =>
+    send<{ success: boolean; message: string }>('/api/antbrowser/stop', {
+      method: 'POST',
+      body: '{}',
+    }, storeId),
+  verifyAntBrowser: (storeId: string) =>
+    send<{ success: boolean; message: string }>('/api/antbrowser/verify', {
+      method: 'POST',
+      body: '{}',
+    }, storeId),
+  checkStoreIP: (storeId: string) =>
+    send<{ success: boolean; result: StoreIPCheckResult }>('/api/antbrowser/check-ip', {
+      method: 'POST',
+      body: '{}',
+    }, storeId),
+
+  // Proxy Pool (sing-box)
+  getProxyPoolStatus: (signal?: AbortSignal) =>
+    send<ProxyPoolStatus>('/api/proxypool/status', { signal }),
+  updateProxyPoolConfig: (patch: { singbox_path?: string }) =>
+    send<{ success: boolean; status: ProxyPoolStatus }>('/api/proxypool/config', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  getSingBoxKernel: (signal?: AbortSignal) =>
+    send<SingBoxKernelStatus>('/api/proxypool/kernel', { signal }),
+  downloadSingBoxKernel: (payload?: { proxy?: boolean; download_url?: string }) =>
+    send<{ success: boolean; kernel: SingBoxKernelStatus }>('/api/proxypool/kernel/download', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  importProxySubscription: (payload: { name?: string; url?: string; content?: string }) =>
+    send<{ success: boolean; result: ProxyImportResult; status: ProxyPoolStatus }>('/api/proxypool/subscriptions/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  refreshProxySubscription: (id: string) =>
+    send<{ success: boolean; result: ProxyImportResult; status: ProxyPoolStatus }>('/api/proxypool/subscriptions/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    }),
+  deleteProxySubscription: (id: string) =>
+    send<{ success: boolean; status: ProxyPoolStatus }>(`/api/proxypool/subscriptions?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  deleteProxyNode: (id: string) =>
+    send<{ success: boolean; status: ProxyPoolStatus }>(`/api/proxypool/nodes?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testProxyNodes: (payload?: { node_id?: string; subscription_id?: string }) =>
+    send<{ success: boolean; results: ProxyNodeTestResult[]; status: ProxyPoolStatus }>('/api/proxypool/nodes/test', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
 }
 
 // Each mounted workspace owns this client, including callbacks that resume
@@ -388,6 +482,23 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
     deleteBooking: (id: number) =>
       request<{ success: boolean }>(`/api/fulfillment/bookings/delete?id=${id}`, {
         method: 'POST',
+      }),
+
+    // Ant Browser per-store instance controls
+    launchAntBrowser: (target: AntBrowserLaunchTarget = 'default') =>
+      request<{ success: boolean; result: AntBrowserLaunchResult }>('/api/antbrowser/launch', {
+        method: 'POST',
+        body: JSON.stringify({ target }),
+      }),
+    stopAntBrowser: () =>
+      request<{ success: boolean; message: string }>('/api/antbrowser/stop', {
+        method: 'POST',
+        body: '{}',
+      }),
+    verifyAntBrowser: () =>
+      request<{ success: boolean; message: string }>('/api/antbrowser/verify', {
+        method: 'POST',
+        body: '{}',
       }),
   }
 }

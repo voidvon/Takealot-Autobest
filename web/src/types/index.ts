@@ -155,6 +155,10 @@ export interface StoreSummary {
   name: string
   group: string
   api_configured: boolean
+  proxy_node_id?: string
+  has_manual_proxy?: boolean
+  ant_profile_id?: string
+  ant_launch_code?: string
   status: Pick<EngineStatus, 'is_running' | 'is_paused' | 'verification_required' | 'membership_verification_required'>
 }
 
@@ -171,9 +175,161 @@ export interface Store {
   bulk_stock: number
   max_fetch_offers: number
   proxy_url?: string
+  proxy_node_id?: string
+  ant_profile_id?: string
+  ant_launch_code?: string
   created_at?: string
   updated_at?: string
   status?: EngineStatus
+}
+
+export type AntBrowserLaunchTarget = 'default' | 'both' | 'workspace' | 'seller' | 'check'
+
+export interface AntBrowserKernelStatus {
+  installed: boolean
+  executable_path?: string
+  version?: string
+  platform: string
+  status: 'idle' | 'checking' | 'downloading' | 'extracting' | 'ready' | 'error'
+  percent: number
+  downloaded: number
+  total: number
+  speed?: string
+  message?: string
+  error?: string
+}
+
+export interface AntBrowserConfig {
+  chrome_path: string
+  open_workspace: boolean
+  open_seller_portal: boolean
+  seller_url: string
+  route_api_traffic: boolean
+}
+
+export interface AntBrowserConfigPatch {
+  chrome_path?: string
+  open_workspace?: boolean
+  open_seller_portal?: boolean
+  seller_url?: string
+  route_api_traffic?: boolean
+}
+
+export interface AntBrowserTestResult {
+  ok: boolean
+  connected: boolean
+  message: string
+}
+
+export interface AntBrowserStoreStatus {
+  store_id: string
+  profile_id?: string
+  profile_name?: string
+  launch_code?: string
+  bound: boolean
+  running: boolean
+  debug_port?: number
+  debug_ready?: boolean
+  pid?: number
+  proxy_mode_label?: string
+  device_summary?: string
+  last_error?: string
+  needs_verification?: boolean
+  verification_message?: string
+}
+
+export interface AntBrowserStatusSnapshot {
+  connected: boolean
+  route_api_traffic: boolean
+  kernel?: AntBrowserKernelStatus
+  error?: string
+  stores: Record<string, AntBrowserStoreStatus>
+}
+
+export interface AntBrowserLaunchResult {
+  store_id: string
+  profile_id: string
+  profile_name: string
+  launch_code: string
+  created: boolean
+  running: boolean
+  debug_port?: number
+  debug_ready?: boolean
+  cdp_url?: string
+  start_urls: string[]
+}
+
+export interface StoreIPCheckResult {
+  store_id: string
+  ip: string
+  country?: string
+  country_code?: string
+  region?: string
+  city?: string
+  isp?: string
+  timezone?: string
+  proxy_label: string
+  latency_ms: number
+}
+
+export interface SingBoxKernelStatus {
+  installed: boolean
+  executable_path?: string
+  version?: string
+  platform: string
+  status: 'idle' | 'checking' | 'downloading' | 'extracting' | 'ready' | 'error'
+  percent: number
+  downloaded: number
+  total: number
+  speed?: string
+  message?: string
+  error?: string
+}
+
+export interface ProxySubscription {
+  id: string
+  name: string
+  url?: string
+  node_count: number
+  last_updated?: string
+  last_error?: string
+  created_at: string
+}
+
+export interface ProxyNode {
+  id: string
+  subscription_id: string
+  subscription_name: string
+  name: string
+  type: string
+  server: string
+  port: number
+  latency_ms: number
+  last_tested_at?: string
+  test_error?: string
+  running: boolean
+  local_port?: number
+}
+
+export interface ProxyPoolStatus {
+  singbox_path: string
+  kernel: SingBoxKernelStatus
+  subscriptions: ProxySubscription[]
+  nodes: ProxyNode[]
+}
+
+export interface ProxyImportResult {
+  subscription: ProxySubscription
+  imported: number
+  skipped: number
+}
+
+export interface ProxyNodeTestResult {
+  node_id: string
+  name: string
+  ok: boolean
+  latency_ms: number
+  error?: string
 }
 
 export interface EngineStatus {

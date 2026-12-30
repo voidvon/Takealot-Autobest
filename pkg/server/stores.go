@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"takealot/pkg/db"
 	"takealot/pkg/engine"
@@ -33,7 +35,7 @@ func storeError(w http.ResponseWriter, err error) {
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "店铺数据格式错误"})
 	case errors.Is(err, db.ErrStoreConflict), errors.Is(err, errStoreBusy):
 		jsonResponse(w, http.StatusConflict, map[string]string{"error": err.Error()})
-	case errors.Is(err, db.ErrStoreID), errors.Is(err, db.ErrStoreName):
+	case errors.Is(err, db.ErrStoreID), errors.Is(err, db.ErrStoreName), errors.Is(err, errInvalidProxyNode):
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	case errors.Is(err, sql.ErrNoRows):
 		jsonResponse(w, http.StatusNotFound, map[string]string{"error": "店铺不存在"})
@@ -42,7 +44,10 @@ func storeError(w http.ResponseWriter, err error) {
 	}
 }
 
-var errStoreBusy = errors.New("请先停止该店铺的跟价任务并等待跟卖结束，再更换授权或代理")
+var (
+	errStoreBusy        = errors.New("请先停止该店铺的跟价任务并等待跟卖结束，再更换授权或代理")
+	errInvalidProxyNode = errors.New("所选代理节点不存在或已被删除")
+)
 
 func (s *Server) updateStore(id string, edit func(*db.Store) error) (db.Store, error) {
 	s.storeLifecycle.Lock()
@@ -52,18 +57,34 @@ func (s *Server) updateStore(id string, edit func(*db.Store) error) (db.Store, e
 		status := s.eng.GetStatus(id)
 		busy = status.IsRunning || status.FollowRunning
 	}
+	var proxyChanged bool
 	store, err := s.db.UpdateStore(id, func(st *db.Store) error {
-		auth, proxy := st.Authorization, st.ProxyURL
+		auth, proxy, proxyNodeID := st.Authorization, st.ProxyURL, st.ProxyNodeID
 		if err := edit(st); err != nil {
 			return err
 		}
-		if busy && (st.Authorization != auth || st.ProxyURL != proxy) {
+		st.ProxyNodeID = strings.TrimSpace(st.ProxyNodeID)
+		if st.ProxyNodeID != "" && st.ProxyNodeID != proxyNodeID && s.proxyPool != nil && !s.proxyPool.NodeExists(st.ProxyNodeID) {
+			return errInvalidProxyNode
+		}
+		if busy && (st.Authorization != auth || st.ProxyURL != proxy || st.ProxyNodeID != proxyNodeID) {
 			return errStoreBusy
 		}
+		proxyChanged = st.ProxyURL != proxy || st.ProxyNodeID != proxyNodeID
 		return nil
 	})
 	if err == nil && s.clientPool != nil {
 		s.clientPool.GetOrCreate(store.ID, store.Authorization, store.ProxyURL)
+	}
+	if err == nil && proxyChanged {
+		if s.antTransport != nil {
+			s.antTransport.ResetStore(store.ID)
+		}
+		if s.antBrowser != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.antBrowser.StopStore(ctx, storeToAntRef(store))
+			cancel()
+		}
 	}
 	return store, err
 }
@@ -163,7 +184,8 @@ func (s *Server) handleStores(w http.ResponseWriter, r *http.Request) {
 		}
 		s.storeLifecycle.Lock()
 		defer s.storeLifecycle.Unlock()
-		if _, err := s.db.GetStore(id); err != nil {
+		deletedStore, err := s.db.GetStore(id)
+		if err != nil {
 			storeError(w, err)
 			return
 		}
@@ -177,6 +199,16 @@ func (s *Server) handleStores(w http.ResponseWriter, r *http.Request) {
 		if err := s.db.DeleteStore(id); err != nil {
 			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
+		}
+		if s.antTransport != nil {
+			s.antTransport.ResetStore(id)
+		}
+		if s.antBrowser != nil && deletedStore != nil && deletedStore.AntProfileID != "" {
+			go func(st db.Store) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = s.antBrowser.StopStore(ctx, storeToAntRef(st))
+			}(*deletedStore)
 		}
 		if s.clientPool != nil {
 			s.clientPool.Remove(id)

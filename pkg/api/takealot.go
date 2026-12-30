@@ -56,21 +56,63 @@ func FormatAuth(auth string) string {
 	return auth
 }
 
+type failClosedRoundTripper struct {
+	err error
+}
+
+func (f failClosedRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
+// ParseProxyURL validates an optional proxy URL. Empty string or direct://
+// explicitly selects direct mode; any other malformed or unsupported proxy
+// returns an error so callers fail closed instead of silently going direct.
+func ParseProxyURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "direct://") || trimmed == "__direct__" {
+		return nil, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return nil, fmt.Errorf("无效代理地址 %q", trimmed)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return u, nil
+	default:
+		return nil, fmt.Errorf("不支持的代理协议 %q", u.Scheme)
+	}
+}
+
 func makeHTTPClient(proxyStr string) *http.Client {
+	u, err := ParseProxyURL(proxyStr)
+	if err != nil {
+		return &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: failClosedRoundTripper{err: fmt.Errorf("代理配置无效（已阻止直连防关联）: %w", err)},
+		}
+	}
 	transport := &http.Transport{
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 20,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	if proxyStr != "" {
-		if u, err := url.Parse(proxyStr); err == nil {
-			transport.Proxy = http.ProxyURL(u)
-		}
+	if u != nil {
+		transport.Proxy = http.ProxyURL(u)
 	}
 	return &http.Client{
 		Timeout:   15 * time.Second,
 		Transport: transport,
 	}
+}
+
+// DoWithProxy executes req strictly through proxyStr (fail-closed if invalid).
+func DoWithProxy(proxyStr string, req *http.Request) (*http.Response, error) {
+	client := makeHTTPClient(proxyStr)
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		defer tr.CloseIdleConnections()
+	}
+	return client.Do(req)
 }
 
 func NewClient(authorization string, proxyURL ...string) *Client {

@@ -5,6 +5,7 @@ import type { StoreSummary } from '../../types'
 import { Dialog, DialogFooter } from '../ui/dialog'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
+import { toast } from '../ui/use-toast'
 
 interface AddStoreModalProps {
   store?: StoreSummary
@@ -96,10 +97,21 @@ export function AddStoreModal({ store, onClose, onSuccess }: AddStoreModalProps)
           <div className="space-y-1.5">
             <div className="flex justify-between items-center">
               <label htmlFor="store-api" className="font-medium">卖家 API 授权<span className="text-muted-foreground">（可选）</span></label>
-              <a href="https://sellers.takealot.com" target="_blank" rel="noreferrer"
-                className="inline-flex items-center gap-1 text-primary text-xs hover:underline">
-                卖家中心 <ExternalLink className="size-3" />
-              </a>
+              {store ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    api.launchAntBrowser(store.id, 'seller').catch(err =>
+                      toast.error('无法打开卖家中心', err instanceof Error ? err.message : String(err))
+                    )
+                  }}
+                  className="inline-flex items-center gap-1 text-primary text-xs hover:underline"
+                >
+                  在指纹浏览器打开卖家中心 <ExternalLink className="size-3" />
+                </button>
+              ) : (
+                <span className="text-muted-foreground text-xs">创建后可在该店独立指纹浏览器中打开卖家中心</span>
+              )}
             </div>
             <Input id="store-api" type="password" autoComplete="new-password" disabled={running}
               placeholder={store?.api_configured ? '已配置，留空保留原授权' : '稍后配置，或输入 Key …'}

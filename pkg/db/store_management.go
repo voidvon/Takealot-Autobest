@@ -2,6 +2,7 @@ package db
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"strings"
 	"unicode/utf8"
@@ -10,14 +11,27 @@ import (
 // StoreSummary is deliberately independent of Store. Credentials and proxy
 // URLs must never be serialized as part of a management response.
 type StoreSummary struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Group         string `json:"group"`
-	APIConfigured bool   `json:"api_configured"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Group          string `json:"group"`
+	APIConfigured  bool   `json:"api_configured"`
+	ProxyNodeID    string `json:"proxy_node_id,omitempty"`
+	HasManualProxy bool   `json:"has_manual_proxy,omitempty"`
+	AntProfileID   string `json:"ant_profile_id,omitempty"`
+	AntLaunchCode  string `json:"ant_launch_code,omitempty"`
 }
 
 func (s Store) Summary() StoreSummary {
-	return StoreSummary{ID: s.ID, Name: s.Name, Group: s.Group, APIConfigured: strings.TrimSpace(s.Authorization) != ""}
+	return StoreSummary{
+		ID:             s.ID,
+		Name:           s.Name,
+		Group:          s.Group,
+		APIConfigured:  strings.TrimSpace(s.Authorization) != "",
+		ProxyNodeID:    strings.TrimSpace(s.ProxyNodeID),
+		HasManualProxy: strings.TrimSpace(s.ProxyURL) != "",
+		AntProfileID:   s.AntProfileID,
+		AntLaunchCode:  s.AntLaunchCode,
+	}
 }
 
 func (d *DB) StoreSummaries() ([]StoreSummary, error) {
@@ -27,10 +41,13 @@ func (d *DB) StoreSummaries() ([]StoreSummary, error) {
 	// Older installations always have a default row. Hide only the original
 	// empty placeholder, and leave it in SQLite for legacy imports.
 	rows, err := d.conn.Query(`
-		SELECT id, name, group_name, length(trim(authorization, char(9,10,13,32))) > 0
+		SELECT id, name, group_name, length(trim(authorization, char(9,10,13,32))) > 0,
+			COALESCE(proxy_node_id, ''), length(trim(COALESCE(proxy_url, ''), char(9,10,13,32))) > 0,
+			COALESCE(ant_profile_id, ''), COALESCE(ant_launch_code, '')
 		FROM stores WHERE (
 			id = 'default' AND name = '默认店铺' AND group_name = '' AND seller_name = ''
-			AND authorization = '' AND COALESCE(proxy_url, '') = '' AND is_active = 1
+			AND authorization = '' AND COALESCE(proxy_url, '') = '' AND COALESCE(proxy_node_id, '') = ''
+			AND COALESCE(ant_profile_id, '') = '' AND is_active = 1
 			AND price_decrease_step = 1 AND price_increase_step = 1 AND rrp_percentage = 120
 			AND interval_minutes = 5 AND bulk_stock = 1 AND max_fetch_offers = 1000
 			AND min_price_ratio = 2 AND created_at = updated_at
@@ -50,7 +67,7 @@ func (d *DB) StoreSummaries() ([]StoreSummary, error) {
 	list := make([]StoreSummary, 0)
 	for rows.Next() {
 		var item StoreSummary
-		if err := rows.Scan(&item.ID, &item.Name, &item.Group, &item.APIConfigured); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.Group, &item.APIConfigured, &item.ProxyNodeID, &item.HasManualProxy, &item.AntProfileID, &item.AntLaunchCode); err != nil {
 			return nil, err
 		}
 		list = append(list, item)
@@ -59,9 +76,10 @@ func (d *DB) StoreSummaries() ([]StoreSummary, error) {
 }
 
 var (
-	ErrStoreConflict = errors.New("店铺别名或 ID 已存在")
-	ErrStoreName     = errors.New("请填写 1 至 42 个字符的店铺别名，分组最多 30 个字符")
-	ErrStoreID       = errors.New("店铺 ID 无效")
+	ErrStoreConflict   = errors.New("店铺别名或 ID 已存在")
+	ErrStoreName       = errors.New("请填写 1 至 42 个字符的店铺别名，分组最多 30 个字符")
+	ErrStoreID         = errors.New("店铺 ID 无效")
+	ErrAntProfileBound = errors.New("该 Ant Browser 实例已绑定到其他店铺，禁止跨店共享")
 )
 
 // Keep older stores editable even if their existing names exceed the new
@@ -133,6 +151,8 @@ func (d *DB) UpdateStore(id string, edit func(*Store) error) (Store, error) {
 		return Store{}, ErrStoreID
 	}
 	updated.SellerName = current.SellerName
+	updated.AntProfileID = current.AntProfileID
+	updated.AntLaunchCode = current.AntLaunchCode
 	if updated.Authorization != current.Authorization {
 		updated.Authorization = strings.TrimSpace(updated.Authorization)
 		updated.SellerName = ""
@@ -157,6 +177,42 @@ func (d *DB) SetSellerName(id, authorization, name string) error {
 	n, err := result.RowsAffected()
 	if err == nil && n == 0 {
 		return ErrStoreID
+	}
+	return err
+}
+
+// SetStoreAntBrowserBinding binds one Ant Browser profile exclusively to one
+// Takealot store. Empty profileID clears the binding without touching other
+// store settings.
+func (d *DB) SetStoreAntBrowserBinding(id, profileID, launchCode string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if strings.TrimSpace(id) == "" || id == "all" {
+		return ErrStoreID
+	}
+	if _, err := d.storeByID(id); err != nil {
+		return err
+	}
+	profileID = strings.TrimSpace(profileID)
+	launchCode = strings.TrimSpace(launchCode)
+	if profileID == "" {
+		launchCode = ""
+	} else {
+		var taken bool
+		if err := d.conn.QueryRow(`SELECT EXISTS(SELECT 1 FROM stores WHERE id <> ? AND ant_profile_id = ?)`, id, profileID).Scan(&taken); err != nil {
+			return err
+		}
+		if taken {
+			return ErrAntProfileBound
+		}
+	}
+	result, err := d.conn.Exec(`UPDATE stores SET ant_profile_id = ?, ant_launch_code = ?, updated_at = datetime('now', 'localtime') WHERE id = ?`, profileID, launchCode, id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
 	}
 	return err
 }
