@@ -14,11 +14,19 @@ const (
 	LegacyCanIni = "can.ini"
 )
 
+// TargetSnapshot is the last saved state seen by an editor, before local edits.
+type TargetSnapshot struct {
+	Selected bool `json:"selected"`
+	MinPrice int  `json:"min_price"`
+	MaxPrice int  `json:"max_price"`
+}
+
 type Target struct {
-	Selected bool   `json:"selected"`
-	MinPrice int    `json:"min_price"`
-	MaxPrice int    `json:"max_price"`
-	StoreID  string `json:"store_id,omitempty"`
+	Selected bool            `json:"selected"`
+	MinPrice int             `json:"min_price"`
+	MaxPrice int             `json:"max_price"`
+	StoreID  string          `json:"store_id,omitempty"`
+	Expected *TargetSnapshot `json:"expected,omitempty"`
 }
 
 type Config struct {

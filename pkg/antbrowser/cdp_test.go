@@ -187,6 +187,14 @@ func newFakeCDPInstance(t *testing.T) *fakeCDPInstance {
 	return inst
 }
 
+func registerFakeInstance(m *Manager, id string, port int) {
+	m.embedded.mu.Lock()
+	defer m.embedded.mu.Unlock()
+	m.embedded.instances[id] = &embeddedInstance{
+		storeID: id, profileID: EmbeddedProfileID(id), debugPort: port, running: true,
+	}
+}
+
 func TestTransportRoutesPerStoreOverDedicatedEmbeddedCDP(t *testing.T) {
 	cdpA := newFakeCDPInstance(t)
 	cdpB := newFakeCDPInstance(t)
@@ -215,6 +223,7 @@ func TestTransportRoutesPerStoreOverDedicatedEmbeddedCDP(t *testing.T) {
 		if store.ID == "shop-b" {
 			port = cdpB.port
 		}
+		registerFakeInstance(mgr, store.ID, port)
 		pid := EmbeddedProfileID(store.ID)
 		code := EmbeddedLaunchCode(store.ID)
 		if saveBinding != nil {
@@ -471,4 +480,252 @@ func TestDisabledBrowserRoutingStillFailsClosedOnBrokenProxyNode(t *testing.T) {
 		t.Fatalf("expected resolved sing-box proxy passed to fallback: err=%v fallback=%v direct=%v proxy=%q", err, fallbackCalled, directCalled, gotFallbackProxy)
 	}
 	_ = resp.Body.Close()
+}
+
+func TestVerificationFollowsActiveRouteAnd401(t *testing.T) {
+	m, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cdp := newFakeCDPInstance(t)
+	m.embedded.testStart = func(_ context.Context, _ string, st StoreRef, _ []string, _, _ bool, _ BindCallback) (*LaunchResult, error) {
+		registerFakeInstance(m, st.ID, cdp.port)
+		return &LaunchResult{CDPURL: cdp.server.URL, DebugPort: cdp.port}, nil
+	}
+	var events []bool
+	tr := NewTransport(m, nil, nil, func(id string, required bool, message string) {
+		if id != "shop" || message == "" {
+			t.Errorf("unexpected event %q %q", id, message)
+		}
+		events = append(events, required)
+	}, nil)
+	setRoute := func(browser bool) {
+		t.Helper()
+		if _, err := m.UpdateConfig(ConfigPatch{RouteAPITraffic: &browser}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cdp.mu.Lock()
+	cdp.respond = func(cdpFetchPayload) cdpFetchResult { return cdpFetchResult{Status: 401, Body: "{}"} }
+	cdp.mu.Unlock()
+	req, _ := http.NewRequest("GET", sellerOrigin+sellerInitialPath, nil)
+	resp, err := tr.Do("shop", "", req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	state := tr.VerificationStates()["shop"]
+	if !state.NeedsVerification || !strings.Contains(state.Message, "401") {
+		t.Fatal(state)
+	}
+	setRoute(false)
+	if err := tr.VerifyStore(context.Background(), "shop", ""); err == nil {
+		t.Fatal("expected unauthorized")
+	}
+	if len(events) != 2 || !events[0] || events[1] {
+		t.Fatalf("inactive route paused engine: %v", events)
+	}
+	m.NativeVerification("shop", true, "native pending")
+	cdp.mu.Lock()
+	cdp.respond = nil
+	cdp.mu.Unlock()
+	if err := tr.VerifyStore(context.Background(), "shop", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 3 || !events[2] || len(tr.VerificationStates()) != 0 {
+		t.Fatalf("inactive check cleared native pause: %v", events)
+	}
+	setRoute(true)
+	if len(events) != 4 || events[3] {
+		t.Fatal(events)
+	}
+	m.NativeVerification("shop", true, "late native event")
+	if len(events) != 4 {
+		t.Fatal(events)
+	}
+	setRoute(false)
+	if len(events) != 5 || !events[4] {
+		t.Fatal(events)
+	}
+	m.NativeVerification("shop", false, "native ready")
+	if len(events) != 6 || events[5] {
+		t.Fatal(events)
+	}
+}
+
+func TestCachedBrowserRechecksPoolEndpoint(t *testing.T) {
+	m, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cdp := newFakeCDPInstance(t)
+	endpoint := "http://127.0.0.1:12345"
+	m.SetProxyResolver(func(context.Context, string, string) (string, string, error) {
+		if endpoint == "removed" {
+			return "", "", errors.New("removed node")
+		}
+		return endpoint, "pool", nil
+	}, nil)
+	var launches []string
+	m.embedded.testStart = func(_ context.Context, _ string, st StoreRef, _ []string, force, _ bool, _ BindCallback) (*LaunchResult, error) {
+		if len(launches) > 0 && !force {
+			t.Error("expected restart on port change")
+		}
+		launches = append(launches, st.ProxyURL)
+		registerFakeInstance(m, st.ID, cdp.port)
+		return &LaunchResult{CDPURL: cdp.server.URL, DebugPort: cdp.port}, nil
+	}
+	tr := NewTransport(m, func(id string) (StoreRef, error) { return StoreRef{ID: id, ProxyNodeID: "node"}, nil }, nil, nil, nil)
+	request := func() error {
+		req, _ := http.NewRequest("GET", sellerOrigin+sellerInitialPath, nil)
+		resp, err := tr.Do("shop", "", req, nil)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	for _, port := range []string{"12345", "12345", "12346"} {
+		endpoint = "http://127.0.0.1:" + port
+		if err := request(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(launches) != 2 || launches[1] != endpoint {
+		t.Fatal(launches)
+	}
+	for _, endpoint = range []string{"removed", ""} {
+		if err := request(); err == nil {
+			t.Fatal("request allowed with unavailable proxy")
+		}
+	}
+	cdp.mu.Lock()
+	defer cdp.mu.Unlock()
+	if len(cdp.calls) != 3 {
+		t.Fatal("request dispatched to stale browser")
+	}
+}
+
+func TestPortReuseCannotRouteARequestToAnotherStore(t *testing.T) {
+	// Unit simulation of a normal browser exit and a loopback port recycled between two stores.
+	c1, c2 := newFakeCDPInstance(t), newFakeCDPInstance(t)
+	m, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	first := true
+	m.embedded.testStart = func(_ context.Context, _ string, s StoreRef, _ []string, _, _ bool, _ BindCallback) (*LaunchResult, error) {
+		c := c1
+		if s.ID == "a" && !first {
+			c = c2
+		}
+		first = false
+		registerFakeInstance(m, s.ID, c.port)
+		return &LaunchResult{StoreID: s.ID, ProfileID: EmbeddedProfileID(s.ID), DebugPort: c.port, CDPURL: c.server.URL, Running: true, DebugReady: true}, nil
+	}
+	tr := NewTransport(m, func(id string) (StoreRef, error) { return StoreRef{ID: id, AntProfileID: EmbeddedProfileID(id)}, nil }, nil, nil, nil)
+	read := func(id, product string) {
+		req, _ := http.NewRequest("GET", publicOrigin+"/rest/v-1-16-0/product-details/PLID"+product, nil)
+		resp, err := tr.Do(id, "", req, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	read("a", "111")
+	a := m.embedded.get("a")
+	a.mu.Lock()
+	a.running = false
+	a.debugPort = 0
+	a.mu.Unlock()
+	c1.mu.Lock()
+	c1.targets = map[string]*cdpTarget{}
+	c1.calls = nil
+	c1.mu.Unlock()
+	read("b", "222")
+	read("a", "333")
+	c1.mu.Lock()
+	defer c1.mu.Unlock()
+	c2.mu.Lock()
+	defer c2.mu.Unlock()
+	if len(c1.calls) != 1 || !strings.Contains(c1.calls[0].Path, "PLID222") ||
+		len(c2.calls) != 1 || !strings.Contains(c2.calls[0].Path, "PLID333") {
+		t.Fatal("public reads routed to the wrong instance after port reuse")
+	}
+}
+
+func TestReadRecoveryUsesCurrentRoute(t *testing.T) {
+	for _, mode := range []string{"reset", "changed", "deleted", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			first, next := newFakeCDPInstance(t), newFakeCDPInstance(t)
+			m, err := NewManager(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			var launches []string
+			m.embedded.testStart = func(_ context.Context, _ string, st StoreRef, _ []string, _, _ bool, _ BindCallback) (*LaunchResult, error) {
+				c := first
+				if len(launches) > 0 {
+					c = next
+				}
+				launches = append(launches, st.ProxyURL)
+				registerFakeInstance(m, st.ID, c.port)
+				return &LaunchResult{StoreID: st.ID, ProfileID: EmbeddedProfileID(st.ID), CDPURL: c.server.URL, DebugPort: c.port, Running: true, DebugReady: true}, nil
+			}
+			const fresh = "http://127.0.0.1:23456"
+			changed := make(chan struct{})
+			tr := NewTransport(m, func(id string) (StoreRef, error) {
+				st := StoreRef{ID: id}
+				select {
+				case <-changed:
+					switch mode {
+					case "deleted":
+						return StoreRef{}, errors.New("deleted")
+					case "unavailable":
+						st.ProxyNodeID = "removed"
+					default:
+						st.ProxyURL = fresh
+					}
+				default:
+				}
+				return st, nil
+			}, nil, nil, nil)
+			first.respond = func(cdpFetchPayload) cdpFetchResult {
+				close(changed)
+				if mode == "reset" {
+					tr.ResetStore("shop")
+					if err := m.StopStore(context.Background(), StoreRef{ID: "shop"}); err != nil {
+						t.Error(err)
+					}
+				}
+				return cdpFetchResult{Error: "network"}
+			}
+			read := func() error {
+				req, _ := http.NewRequest("GET", publicOrigin+"/rest/v-1-16-0/product-details/PLID111", nil)
+				resp, err := tr.Do("shop", "", req, nil)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				return err
+			}
+			err = read()
+			if mode != "changed" {
+				if err == nil || len(launches) != 1 {
+					t.Fatalf("retried stale route: %q %v", launches, err)
+				}
+				if mode != "reset" {
+					return
+				}
+				err = read()
+			}
+			next.mu.Lock()
+			defer next.mu.Unlock()
+			if err != nil || len(launches) != 2 || launches[1] != fresh || len(next.calls) != 1 {
+				t.Fatalf("recovery: launches=%q calls=%d err=%v", launches, len(next.calls), err)
+			}
+		})
+	}
 }

@@ -123,12 +123,16 @@ func TestFollowBatchCreatesOnlySelectedVariantsWithIndependentFloors(t *testing.
 				return &http.Response{StatusCode: 201, Body: http.NoBody}, nil
 			})
 			eng.membershipChecker = membershipCheckFunc(func() bool { return !expire || len(writes) == 0 })
+			baseline, err := database.LoadStoreTargets("default")
+			if err != nil {
+				t.Fatal(err)
+			}
 			eng.executeFollowBatch(eng.getOrCreateWorker("default"), []FollowItem{
 				{URL: "PLID500", TSINID: "111", Stock: 1, MinPrice: 80, MaxPrice: 150, SellingPrice: 100},
 				{URL: "PLID500", TSINID: "222", Stock: 3, MinPrice: 210, MaxPrice: 300},
 				{URL: "PLID500", TSINID: "333", Stock: 1, MinPrice: 1},
 				{URL: "PLID500", TSINID: "999", Stock: 1, MinPrice: 1},
-			})
+			}, baseline)
 			wantCount := 2
 			if expire {
 				wantCount = 1
@@ -202,10 +206,68 @@ func TestFollowExecutionRejectsUnverifiedVariantIdentity(t *testing.T) {
 				}
 				return jsonFollowResponse(tc.response), nil
 			})
-			eng.executeFollowBatch(eng.getOrCreateWorker("default"), []FollowItem{{URL: "PLID500", TSINID: "111", Stock: 1, MinPrice: 210}})
+			eng.executeFollowBatch(eng.getOrCreateWorker("default"), []FollowItem{{URL: "PLID500", TSINID: "111", Stock: 1, MinPrice: 210}}, nil)
 			targets, err := database.LoadStoreTargets("default")
 			if err != nil || len(targets) != 0 {
 				t.Fatalf("unverified variant added to monitors: %+v %v", targets, err)
+			}
+		})
+	}
+}
+
+func TestFollowKeepsNewerLimits(t *testing.T) {
+	for _, stage := range []string{"lookup", "queued", "inflight", "initially stricter", "new monitor"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			eng, database, pool := followTestEngine(t)
+			const key = "111/500"
+			initial := config.Target{Selected: true, MinPrice: 100, MaxPrice: 400}
+			if stage == "initially stricter" {
+				initial.MinPrice = 210
+			}
+			if stage != "new monitor" {
+				// Exercise the same legacy fallback as the offers list.
+				if err := database.SaveStoreTargets("default", map[string]config.Target{"111": initial}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			edit := func() {
+				if err := database.SaveStoreTargets("default", map[string]config.Target{key: {MinPrice: 210, MaxPrice: 400}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writes := 0
+			pool.SetRequestTransport(func(_, _ string, req *http.Request, _ func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+				if req.Method == http.MethodGet {
+					if stage == "lookup" || stage == "new monitor" {
+						edit()
+					}
+					return jsonFollowResponse(followMPVFixture), nil
+				}
+				if stage == "queued" {
+					edit()
+				}
+				if err := api.CheckPriceGuard(req.Context()); err != nil {
+					return nil, err
+				}
+				writes++
+				if stage == "inflight" {
+					edit()
+				}
+				return jsonFollowResponse("{}"), nil
+			})
+			baseline, err := database.LoadStoreTargets("default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng.executeFollowBatch(eng.getOrCreateWorker("default"), []FollowItem{{URL: "PLID500", TSINID: "111", Stock: 1, MinPrice: 100, MaxPrice: 400}}, baseline)
+			wantWrites := 0
+			if stage == "inflight" {
+				wantWrites = 1
+			}
+			got, err := database.LoadTargetSnapshot("default", key)
+			if err != nil || got.MinPrice != 210 || got.Selected != (stage == "initially stricter") || got.MaxPrice != 400 || writes != wantWrites {
+				t.Fatalf("stage %s writes=%d target=%+v err=%v", stage, writes, got, err)
 			}
 		})
 	}

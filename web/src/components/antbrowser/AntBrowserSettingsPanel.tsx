@@ -85,6 +85,7 @@ export function AntBrowserSettingsPanel({ onUpdated }: AntBrowserSettingsPanelPr
 
   const handleDownloadKernel = async () => {
     setError('')
+    setTestResult(null)
     try {
       const res = await api.downloadAntBrowserKernel({ proxy: useProxyDownload })
       setKernel(res.kernel)
@@ -101,9 +102,6 @@ export function AntBrowserSettingsPanel({ onUpdated }: AntBrowserSettingsPanelPr
     try {
       const res = await api.testAntBrowser(buildPatch())
       setTestResult(res)
-      if (!res.ok) {
-        setError(res.message)
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '检测内核失败')
     } finally {
@@ -115,6 +113,7 @@ export function AntBrowserSettingsPanel({ onUpdated }: AntBrowserSettingsPanelPr
     event.preventDefault()
     setSaving(true)
     setError('')
+    setTestResult(null)
     try {
       const { config: updated } = await api.updateAntBrowserConfig(buildPatch())
       setChromePath(updated.chrome_path || '')
@@ -137,7 +136,7 @@ export function AntBrowserSettingsPanel({ onUpdated }: AntBrowserSettingsPanelPr
   }
 
   return (
-    <form onSubmit={handleSave} className="space-y-3 border-t pt-4">
+    <form onSubmit={handleSave} onChange={() => setTestResult(null)} className="space-y-3 border-t pt-4">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-sm font-semibold">
           <Globe className="size-4 text-primary" />
@@ -213,11 +212,11 @@ export function AntBrowserSettingsPanel({ onUpdated }: AntBrowserSettingsPanelPr
         </div>
         <div className="flex items-center justify-between gap-2">
           <span>启动实例时打开本地店铺工作台</span>
-          <Switch checked={openWorkspace} onCheckedChange={setOpenWorkspace} />
+          <Switch aria-label="启动实例时打开本地店铺工作台" checked={openWorkspace} onCheckedChange={setOpenWorkspace} />
         </div>
         <div className="flex items-center justify-between gap-2">
           <span>启动实例时打开 Takealot 卖家后台</span>
-          <Switch checked={openSellerPortal} onCheckedChange={setOpenSellerPortal} />
+          <Switch aria-label="启动实例时打开 Takealot 卖家后台" checked={openSellerPortal} onCheckedChange={setOpenSellerPortal} />
         </div>
         {openSellerPortal && (
           <div className="space-y-1 pt-1">
@@ -239,15 +238,15 @@ export function AntBrowserSettingsPanel({ onUpdated }: AntBrowserSettingsPanelPr
           <span>{testResult.message}</span>
         </div>
       )}
-      {error && !testResult && (
+      {error && (
         <p role="alert" className="text-xs text-destructive">{error}</p>
       )}
 
       <div className="flex items-center justify-end gap-2 pt-1">
-        <Button type="button" size="sm" variant="outline" loading={testing} onClick={handleTest}>
+        <Button type="button" size="sm" variant="outline" loading={testing} disabled={saving} onClick={handleTest}>
           <PlugZap className="size-3.5" />检测内核
         </Button>
-        <Button type="submit" size="sm" loading={saving}>
+        <Button type="submit" size="sm" loading={saving} disabled={testing}>
           <Save className="size-3.5" />保存配置
         </Button>
       </div>

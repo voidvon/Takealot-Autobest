@@ -14,6 +14,31 @@ import (
 	"takealot/pkg/engine"
 )
 
+func TestStaleWindowCannotOverwriteSavedLimits(t *testing.T) {
+	s := workspaceServer(t)
+	if err := s.db.SaveStoreCachedOffers("branch", []db.CachedOffer{{Key: "111/222", TSINID: "111", PLID: "222"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Both windows initially see the same floor, including for legacy TSIN-only rows.
+	workspaceRequest(t, s, "POST", "targets", `{"111":{"min_price":100}}`, 200, "branch")
+	workspaceRequest(t, s, "POST", "targets", `{"111/222":{"min_price":210,"expected":{"min_price":100}}}`, 200, "branch")
+	const stale = `{"111/222":{"selected":true,"min_price":100,"expected":{"min_price":100}}}`
+	workspaceRequest(t, s, "POST", "targets/batch", `{"stores":{"default":{"other":{"min_price":30}},"branch":`+stale+`}}`, 409, "all")
+	workspaceRequest(t, s, "POST", "targets", stale, 409, "branch")
+	workspaceRequest(t, s, "POST", "targets/prices", `{"items":[{"key":"111/222","min_price":150,"expected":{"min_price":100}}]}`, 409, "branch")
+	if n, err := s.db.CountStoreTargets("default"); err != nil || n != 0 {
+		t.Fatalf("partial batch save: %d %v", n, err)
+	}
+	if saved, err := s.db.LoadStoreTarget("branch", "111/222"); err != nil || saved.MinPrice != 210 || saved.Selected {
+		t.Fatalf("stale update applied: %+v %v", saved, err)
+	}
+	workspaceRequest(t, s, "POST", "targets/batch", `{"stores":{"branch":{"111/222":{"selected":true,"min_price":210,"expected":{"min_price":210}}}}}`, 200, "all")
+	workspaceRequest(t, s, "POST", "targets/prices", `{"items":[{"key":"111/222","min_price":235,"expected":{"selected":true,"min_price":210}}]}`, 200, "branch")
+	if saved, err := s.db.LoadStoreTarget("branch", "111/222"); err != nil || saved.MinPrice != 235 || !saved.Selected {
+		t.Fatalf("fresh update lost: %+v %v", saved, err)
+	}
+}
+
 func TestVariantPriceConfigurationIsIndependentAndStoreScoped(t *testing.T) {
 	database, err := db.New(filepath.Join(t.TempDir(), "prices.db"))
 	if err != nil {

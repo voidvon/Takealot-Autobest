@@ -20,11 +20,13 @@ import (
 )
 
 type Manager struct {
-	mu        sync.Mutex
-	statePath string
-	state     poolState
-	kernel    *kernelManager
-	runtime   *singBoxRuntime
+	mu         sync.Mutex
+	statePath  string
+	state      poolState
+	kernel     *kernelManager
+	runtime    *singBoxRuntime
+	refreshing map[string]uint64
+	refreshSeq uint64
 }
 
 func NewManager(dataRoot string) (*Manager, error) {
@@ -34,8 +36,9 @@ func NewManager(dataRoot string) (*Manager, error) {
 			Subscriptions: []Subscription{},
 			Nodes:         []ProxyNode{},
 		},
-		kernel:  newKernelManager(dataRoot),
-		runtime: newSingBoxRuntime(dataRoot),
+		kernel:     newKernelManager(dataRoot),
+		runtime:    newSingBoxRuntime(dataRoot),
+		refreshing: make(map[string]uint64),
 	}
 	if dataRoot == "" {
 		m.statePath = ""
@@ -181,6 +184,11 @@ func (m *Manager) ResolveStoreProxy(ctx context.Context, proxyNodeID, manualProx
 		return trimmed, "手动代理", nil
 	}
 
+	// Serialize lookup and startup with removal so a delayed lookup cannot
+	// restart an already deleted node after stop has completed.
+	lock := m.runtime.lockNode(nodeID)
+	lock.Lock()
+	defer lock.Unlock()
 	m.mu.Lock()
 	customPath := m.state.SingBoxPath
 	var found *ProxyNode
@@ -198,7 +206,7 @@ func (m *Manager) ResolveStoreProxy(ctx context.Context, proxyNodeID, manualProx
 	}
 
 	binPath, _ := m.kernel.FindExecutable(customPath)
-	endpoint, _, err := m.runtime.ensureStarted(ctx, binPath, *found)
+	endpoint, _, err := m.runtime.ensureStartedLocked(ctx, binPath, *found)
 	if err != nil {
 		return "", found.Name, err
 	}
@@ -279,27 +287,40 @@ func (m *Manager) RefreshSubscription(ctx context.Context, subID string) (*Impor
 	}
 
 	m.mu.Lock()
-	subIdx := -1
 	var sub Subscription
-	for i, s := range m.state.Subscriptions {
+	for _, s := range m.state.Subscriptions {
 		if s.ID == subID {
-			subIdx = i
 			sub = s
 			break
 		}
 	}
-	m.mu.Unlock()
-
-	if subIdx < 0 {
+	if sub.ID == "" {
+		m.mu.Unlock()
 		return nil, errors.New("订阅不存在")
 	}
 	if strings.TrimSpace(sub.URL) == "" {
+		m.mu.Unlock()
 		return nil, errors.New("该分组为手动粘贴导入，不支持远程刷新")
 	}
+	m.refreshSeq++
+	seq := m.refreshSeq
+	m.refreshing[subID] = seq
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if m.refreshing[subID] == seq {
+			delete(m.refreshing, subID)
+		}
+		m.mu.Unlock()
+	}()
 
 	content, err := fetchSubscriptionContent(ctx, sub.URL)
 	if err != nil {
 		m.mu.Lock()
+		if m.refreshing[subID] != seq {
+			m.mu.Unlock()
+			return nil, errors.New("订阅已变更，已丢弃过期刷新结果")
+		}
 		for i := range m.state.Subscriptions {
 			if m.state.Subscriptions[i].ID == subID {
 				m.state.Subscriptions[i].LastError = err.Error()
@@ -318,28 +339,41 @@ func (m *Manager) RefreshSubscription(ctx context.Context, subID string) (*Impor
 
 	var removedIDs []string
 	m.mu.Lock()
-	oldByID := make(map[string]ProxyNode)
+	if m.refreshing[subID] != seq {
+		m.mu.Unlock()
+		return nil, errors.New("订阅已变更，已丢弃过期刷新结果")
+	}
+	// Keep existing assignments, including IDs issued before outbound-aware
+	// parsing. Never let a different route inherit an ID by list position.
+	previous := make(map[string][]ProxyNode)
+	oldIDs := make(map[string]bool)
 	remaining := make([]ProxyNode, 0, len(m.state.Nodes))
 	for _, n := range m.state.Nodes {
 		if n.SubscriptionID == subID {
-			oldByID[n.ID] = n
+			key := nodeIdentity(n)
+			previous[key] = append(previous[key], n)
+			oldIDs[n.ID] = true
 		} else {
 			remaining = append(remaining, n)
 		}
 	}
-	newIDSet := make(map[string]bool, len(parsed))
 	for i := range parsed {
-		newIDSet[parsed[i].ID] = true
-		// Preserve latency measurement if the node was already tested.
-		if prev, ok := oldByID[parsed[i].ID]; ok {
+		key := nodeIdentity(parsed[i])
+		if matches := previous[key]; len(matches) > 0 {
+			prev := matches[0]
+			previous[key] = matches[1:]
+			parsed[i].ID = prev.ID
 			parsed[i].LatencyMs = prev.LatencyMs
 			parsed[i].LastTestedAt = prev.LastTestedAt
 			parsed[i].TestError = prev.TestError
+		} else if oldIDs[parsed[i].ID] {
+			// A removed duplicate may have left a gap in the occurrence numbers.
+			parsed[i].ID = "node_" + randomHex(16)
 		}
 	}
-	for oldID := range oldByID {
-		if !newIDSet[oldID] {
-			removedIDs = append(removedIDs, oldID)
+	for _, unmatched := range previous {
+		for _, old := range unmatched {
+			removedIDs = append(removedIDs, old.ID)
 		}
 	}
 
@@ -398,6 +432,7 @@ func (m *Manager) DeleteSubscription(subID string) error {
 		}
 		nextNodes = append(nextNodes, n)
 	}
+	delete(m.refreshing, subID)
 	m.state.Subscriptions = nextSubs
 	m.state.Nodes = nextNodes
 	err := m.saveLocked()
@@ -432,6 +467,7 @@ func (m *Manager) DeleteNode(nodeID string) error {
 	}
 	m.state.Nodes = nextNodes
 	if subID != "" {
+		delete(m.refreshing, subID)
 		count := 0
 		for _, n := range nextNodes {
 			if n.SubscriptionID == subID {

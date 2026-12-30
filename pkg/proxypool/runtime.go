@@ -85,23 +85,14 @@ func (r *singBoxRuntime) runningPorts() map[string]int {
 	return out
 }
 
-func (r *singBoxRuntime) isRunning(nodeID string) bool {
-	r.mu.Lock()
-	inst := r.nodes[nodeID]
-	r.mu.Unlock()
-	if inst == nil {
-		return false
-	}
-	inst.mu.Lock()
-	defer inst.mu.Unlock()
-	return inst.running && inst.localPort > 0
-}
-
 func (r *singBoxRuntime) ensureStarted(ctx context.Context, singBoxBin string, node ProxyNode) (endpoint string, startedNew bool, err error) {
 	lock := r.lockNode(node.ID)
 	lock.Lock()
 	defer lock.Unlock()
+	return r.ensureStartedLocked(ctx, singBoxBin, node)
+}
 
+func (r *singBoxRuntime) ensureStartedLocked(ctx context.Context, singBoxBin string, node ProxyNode) (endpoint string, startedNew bool, err error) {
 	if strings.TrimSpace(singBoxBin) == "" {
 		// Allow plain HTTP/SOCKS nodes even before sing-box is installed.
 		if direct, ok := directProxyURLFromNode(node); ok {
@@ -254,13 +245,18 @@ func (r *singBoxRuntime) CloseAll() {
 }
 
 func (r *singBoxRuntime) testNode(ctx context.Context, singBoxBin string, node ProxyNode) (latencyMs int, err error) {
-	wasRunning := r.isRunning(node.ID)
-	endpoint, startedNew, err := r.ensureStarted(ctx, singBoxBin, node)
+	// A probe owns its process. A production request can start the same
+	// outbound concurrently without inheriting the probe's cleanup.
+	node.ID = "probe_" + randomHex(12)
+	defer func() {
+		r.stop(node.ID)
+		r.mu.Lock()
+		delete(r.nodeLock, node.ID)
+		r.mu.Unlock()
+	}()
+	endpoint, _, err := r.ensureStarted(ctx, singBoxBin, node)
 	if err != nil {
 		return -1, err
-	}
-	if startedNew && !wasRunning {
-		defer r.stop(node.ID)
 	}
 
 	proxyURL, err := url.Parse(endpoint)

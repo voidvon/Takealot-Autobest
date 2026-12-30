@@ -143,6 +143,28 @@ func TestSplitPanelsSwitchStoresAndHideTogether(t *testing.T) {
 	}
 }
 
+func TestNativeSessionRechecksAutomaticPriceAtDispatch(t *testing.T) {
+	m, driver := testManager(t)
+	defer m.Close()
+	if err := m.Configure("shop", "", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Check(context.Background(), "shop", "", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	before := len(driver.calls)
+	current := true
+	pool := api.NewClientPool()
+	pool.SetRequestTransport(func(id, proxy string, req *http.Request, _ func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+		current = false
+		return m.Do(id, proxy, req, forbiddenFallback)
+	})
+	err := pool.GetOrCreate("shop", "fixture", "").UpdateOfferPriceIfCurrent("123", 120, func() bool { return current })
+	if !errors.Is(err, api.ErrPriceChanged) || len(driver.calls) != before {
+		t.Fatalf("obsolete native write: %v, calls=%d", err, len(driver.calls)-before)
+	}
+}
+
 func TestSessionBlocksUntilVerifiedAndRoutesWritesWithoutExportingCookies(t *testing.T) {
 	manager, driver := testManager(t)
 	if err := manager.Configure("shop-a", "", true); err != nil {

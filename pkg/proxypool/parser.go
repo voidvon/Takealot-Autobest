@@ -70,20 +70,22 @@ func ParseSubscriptionContent(raw, subID, subName string) ([]ProxyNode, int, err
 	return assignStableNodeIDs(nodes, subID), skipped, nil
 }
 
+// The display name and endpoint may be shared by distinct routes. Compare
+// the normalized outbound as well, including after a JSON save and reload.
+func nodeIdentity(n ProxyNode) string {
+	return n.Name + "\x00" + outboundFingerprint(n.Outbound)
+}
+
 func assignStableNodeIDs(nodes []ProxyNode, subID string) []ProxyNode {
 	seen := make(map[string]int, len(nodes))
 	for i := range nodes {
-		baseKey := fmt.Sprintf("%s|%s|%s|%d|%s", subID, nodes[i].Type, nodes[i].Server, nodes[i].Port, nodes[i].Name)
-		occ := seen[baseKey]
-		seen[baseKey] = occ + 1
-		if occ > 0 {
-			baseKey = fmt.Sprintf("%s#%d", baseKey, occ)
-		}
-		sum := sha256.Sum256([]byte(baseKey))
-		nodes[i].ID = "node_" + hex.EncodeToString(sum[:])[:12]
 		if nodes[i].Outbound != nil {
 			nodes[i].Outbound["tag"] = "proxy"
 		}
+		key := nodeIdentity(nodes[i])
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", subID, key, seen[key])))
+		nodes[i].ID = "node_" + hex.EncodeToString(sum[:16])
+		seen[key]++
 	}
 	return nodes
 }

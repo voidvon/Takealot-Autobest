@@ -12,9 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"takealot/pkg/localstate"
 )
 
 const (
@@ -67,11 +71,14 @@ func (k *kernelManager) chromeDir() string {
 }
 
 func (k *kernelManager) FindExecutable(customPath string) (string, string) {
-	candidates := make([]string, 0, 5)
-	if trimmed := strings.TrimSpace(customPath); trimmed != "" {
-		candidates = append(candidates, trimmed)
+	if path, ok := findChromiumBinary(customPath); ok {
+		return path, detectKernelVersion(path)
 	}
+	var candidates []string
 	if dir := k.chromeDir(); dir != "" {
+		if path, ok := installedChromium(dir); ok {
+			return path, detectKernelVersion(path)
+		}
 		candidates = append(candidates, dir)
 	}
 	if exe, err := os.Executable(); err == nil {
@@ -88,6 +95,41 @@ func (k *kernelManager) FindExecutable(customPath string) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+const kernelPrefix = "fingerprint-chromium-"
+
+func installedChromium(dir string) (string, bool) {
+	// Store only a directory name so that the data folder remains portable.
+	raw, _ := os.ReadFile(filepath.Join(dir, ".current"))
+	name := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(name, kernelPrefix) && filepath.Base(name) == name {
+		if path, ok := findChromiumBinary(filepath.Join(dir, name)); ok {
+			return path, true
+		}
+	}
+	// Older installations have no marker. Compare dotted versions numerically.
+	entries, _ := os.ReadDir(dir)
+	var versions []string
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), kernelPrefix) {
+			versions = append(versions, entry.Name())
+		}
+	}
+	slices.SortFunc(versions, func(a, b string) int {
+		parts := func(s string) []string { return strings.Split(strings.TrimPrefix(s, kernelPrefix), ".") }
+		return slices.CompareFunc(parts(b), parts(a), func(x, y string) int {
+			i, _ := strconv.Atoi(x)
+			j, _ := strconv.Atoi(y)
+			return i - j
+		})
+	})
+	for _, version := range versions {
+		if path, ok := findChromiumBinary(filepath.Join(dir, version)); ok {
+			return path, true
+		}
+	}
+	return "", false
 }
 
 func (k *kernelManager) Status(customPath string) KernelStatus {
@@ -201,7 +243,7 @@ func (k *kernelManager) runDownload(useProxy bool, customURL string) {
 		s.Message = "下载完成，正在解压安装指纹浏览器内核..."
 	})
 
-	destDir := filepath.Join(chromeDir, "fingerprint-chromium-"+sanitizeTag(tag))
+	destDir := filepath.Join(chromeDir, kernelPrefix+sanitizeTag(tag))
 	_ = os.RemoveAll(destDir)
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		k.fail(fmt.Errorf("创建安装目录失败: %w", err))
@@ -218,6 +260,10 @@ func (k *kernelManager) runDownload(useProxy bool, customURL string) {
 	if !ok {
 		_ = os.RemoveAll(destDir)
 		k.fail(errors.New("解压完成但未找到浏览器可执行文件"))
+		return
+	}
+	if err := localstate.WriteFile(filepath.Join(chromeDir, ".current"), []byte(filepath.Base(destDir)), 0600); err != nil {
+		k.fail(fmt.Errorf("保存当前内核版本失败: %w", err))
 		return
 	}
 
@@ -491,6 +537,8 @@ func findChromiumBinary(base string) (string, bool) {
 				return p, true
 			}
 		}
+		// WalkDir visits its root first. Never recurse into the same bundle.
+		return "", false
 	}
 
 	var candidates []string
@@ -553,8 +601,8 @@ func findChromiumBinary(base string) (string, bool) {
 func detectKernelVersion(execPath string) string {
 	slash := filepath.ToSlash(execPath)
 	for _, part := range strings.Split(slash, "/") {
-		if strings.HasPrefix(part, "fingerprint-chromium-") {
-			return strings.TrimPrefix(part, "fingerprint-chromium-")
+		if strings.HasPrefix(part, kernelPrefix) {
+			return strings.TrimPrefix(part, kernelPrefix)
 		}
 	}
 	return ""

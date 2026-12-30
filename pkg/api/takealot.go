@@ -189,6 +189,27 @@ type ClientPool struct {
 // selecting a persistent, per-store browser session when the user enables it.
 type RequestTransport func(storeID, proxy string, req *http.Request, direct func(*http.Request) (*http.Response, error)) (*http.Response, error)
 
+type priceGuardKey struct{}
+
+var ErrPriceChanged = errors.New("监控配置已变化或无法读取，已取消旧调价决策")
+
+// WithPriceGuard scopes the last check to one write. Keep reads and other
+// operations on the original client, including when they share a store.
+func (c *Client) WithPriceGuard(current func() bool) *Client {
+	return c.WithContext(context.WithValue(c.ctx, priceGuardKey{}, current))
+}
+
+// CheckPriceGuard runs after rate limiting and again immediately before dispatch.
+func CheckPriceGuard(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if check, ok := ctx.Value(priceGuardKey{}).(func() bool); ok && (check == nil || !check()) {
+		return ErrPriceChanged
+	}
+	return ctx.Err()
+}
+
 type VerificationRequiredError struct{ Message string }
 
 func (e *VerificationRequiredError) Error() string { return e.Message }
@@ -371,6 +392,9 @@ func (c *Client) doRequest(method, urlStr string, body []byte) (*http.Response, 
 		if err := c.waitRateLimit(key); err != nil {
 			return nil, err
 		}
+		if err := CheckPriceGuard(c.ctx); err != nil {
+			return nil, err
+		}
 
 		var bodyReader io.Reader
 		if len(body) > 0 {
@@ -396,6 +420,9 @@ func (c *Client) doRequest(method, urlStr string, body []byte) (*http.Response, 
 		if err != nil {
 			if c.ctx.Err() != nil {
 				return nil, c.ctx.Err()
+			}
+			if errors.Is(err, ErrPriceChanged) {
+				return nil, ErrPriceChanged
 			}
 			var terminal interface{ NoRetry() bool }
 			if errors.As(err, &terminal) && terminal.NoRetry() {
@@ -1013,6 +1040,10 @@ func (b *PublicBuybox) IsSolo(ownSKU string, ownPrice int) bool {
 		return true
 	}
 	return ownPrice > 0 && int(item.Price) == ownPrice
+}
+
+func (c *Client) UpdateOfferPriceIfCurrent(offerID string, price int, current func() bool) error {
+	return c.WithPriceGuard(current).UpdateOfferPrice(offerID, price)
 }
 
 // UpdateOfferPrice changes only the selling price. Omit RRP to preserve the platform value.

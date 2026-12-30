@@ -32,15 +32,15 @@ type VerificationCallback func(storeID string, required bool, message string)
 type transportSession struct {
 	sem chan struct{}
 
-	mu                  sync.Mutex
-	profileID           string
-	proxyURL            string
-	proxyNodeID         string
-	debugPort           int
-	cdpBaseURL          string
-	targets             [2]string
-	needsVerification   bool
-	verificationMessage string
+	mu          sync.Mutex
+	generation  uint64
+	instance    *embeddedInstance
+	profileID   string
+	proxyURL    string
+	proxyNodeID string
+	debugPort   int
+	cdpBaseURL  string
+	targets     [2]string
 }
 
 func newTransportSession() *transportSession {
@@ -67,24 +67,27 @@ type StoreVerificationState struct {
 // lookups, offer sync, price PATCH, orders/invoices) through that store's
 // dedicated 1:1 Ant Browser instance over its loopback Chromium CDP port.
 type Transport struct {
-	mgr            *Manager
-	storeLookup    StoreLookupFunc
-	saveBinding    BindCallback
-	onVerification VerificationCallback
-	fallback       api.RequestTransport
+	mgr         *Manager
+	storeLookup StoreLookupFunc
+	saveBinding BindCallback
+	fallback    api.RequestTransport
 
 	mu       sync.Mutex
 	sessions map[string]*transportSession
 }
 
 func NewTransport(mgr *Manager, storeLookup StoreLookupFunc, saveBinding BindCallback, onVerification VerificationCallback, fallback api.RequestTransport) *Transport {
+	if mgr != nil {
+		mgr.verification.mu.Lock()
+		mgr.verification.publish = onVerification
+		mgr.verification.mu.Unlock()
+	}
 	return &Transport{
-		mgr:            mgr,
-		storeLookup:    storeLookup,
-		saveBinding:    saveBinding,
-		onVerification: onVerification,
-		fallback:       fallback,
-		sessions:       make(map[string]*transportSession),
+		mgr:         mgr,
+		storeLookup: storeLookup,
+		saveBinding: saveBinding,
+		fallback:    fallback,
+		sessions:    make(map[string]*transportSession),
 	}
 }
 
@@ -107,38 +110,12 @@ func (t *Transport) ResetStore(storeID string) {
 		return
 	}
 	s.mu.Lock()
+	s.generation++
+	s.instance = nil
 	s.debugPort = 0
 	s.cdpBaseURL = ""
 	s.targets = [2]string{}
 	s.mu.Unlock()
-}
-
-func (t *Transport) VerificationStates() map[string]StoreVerificationState {
-	t.mu.Lock()
-	sessions := make(map[string]*transportSession, len(t.sessions))
-	for id, s := range t.sessions {
-		sessions[id] = s
-	}
-	t.mu.Unlock()
-
-	out := make(map[string]StoreVerificationState, len(sessions))
-	for id, s := range sessions {
-		s.mu.Lock()
-		if s.needsVerification {
-			out[id] = StoreVerificationState{
-				NeedsVerification: true,
-				Message:           s.verificationMessage,
-			}
-		}
-		s.mu.Unlock()
-	}
-	return out
-}
-
-func (t *Transport) notifyVerification(storeID string, required bool, message string) {
-	if t.onVerification != nil {
-		t.onVerification(storeID, required, message)
-	}
 }
 
 func takealotOriginIndex(req *http.Request) (int, string, error) {
@@ -189,13 +166,9 @@ func (t *Transport) Do(storeID, proxy string, req *http.Request, direct func(*ht
 	}
 	defer s.release()
 
-	s.mu.Lock()
-	if s.needsVerification {
-		msg := firstNonEmpty(s.verificationMessage, "请在对应店铺的指纹浏览器窗口完成验证，随后点击“检查并恢复”")
-		s.mu.Unlock()
-		return nil, &api.VerificationRequiredError{Message: msg}
+	if state := t.mgr.browserVerification(storeID); state.NeedsVerification {
+		return nil, &api.VerificationRequiredError{Message: state.Message}
 	}
-	s.mu.Unlock()
 
 	return t.executeInSession(req.Context(), storeID, proxy, s, req, originIdx, origin, bodyBytes, false)
 }
@@ -209,25 +182,14 @@ func (t *Transport) doWithoutBrowserRouting(storeID, fallbackProxy string, req *
 		if err != nil {
 			return nil, &api.VerificationRequiredError{Message: fmt.Sprintf("读取店铺代理配置失败（已阻止直连防关联）: %v", err)}
 		}
-		hasAssignedProxy := (strings.TrimSpace(store.ProxyNodeID) != "" && store.ProxyNodeID != DirectProxyID) ||
-			(strings.TrimSpace(store.ProxyURL) != "" && !strings.EqualFold(strings.TrimSpace(store.ProxyURL), DirectProxyURL) && strings.TrimSpace(store.ProxyURL) != DirectProxyID)
-		if hasAssignedProxy {
-			resolved, resErr := t.mgr.ResolveStoreProxy(req.Context(), store)
-			if resErr != nil {
-				return nil, &api.VerificationRequiredError{Message: fmt.Sprintf("代理线路不可用（已阻止直连防关联）: %v", resErr)}
-			}
-			if _, parseErr := api.ParseProxyURL(resolved); parseErr != nil {
-				return nil, &api.VerificationRequiredError{Message: fmt.Sprintf("代理地址无效（已阻止直连防关联）: %v", parseErr)}
-			}
-			if resolved == "" {
-				return nil, &api.VerificationRequiredError{Message: "代理节点未返回有效出口地址（已阻止直连防关联）"}
-			}
-			effectiveProxy = resolved
-			if effectiveProxy != strings.TrimSpace(fallbackProxy) {
-				proxyEndpoint := effectiveProxy
-				directFn = func(r *http.Request) (*http.Response, error) {
-					return api.DoWithProxy(proxyEndpoint, r)
-				}
+		resolved, resErr := t.mgr.ResolveStoreProxy(req.Context(), store)
+		if resErr != nil {
+			return nil, &api.VerificationRequiredError{Message: fmt.Sprintf("代理线路不可用（已阻止直连防关联）: %v", resErr)}
+		}
+		effectiveProxy = resolved
+		if effectiveProxy != strings.TrimSpace(fallbackProxy) {
+			directFn = func(r *http.Request) (*http.Response, error) {
+				return api.DoWithProxy(effectiveProxy, r)
 			}
 		}
 	}
@@ -238,10 +200,16 @@ func (t *Transport) doWithoutBrowserRouting(storeID, fallbackProxy string, req *
 		}
 	}
 
-	if t != nil && t.fallback != nil {
-		return t.fallback(storeID, effectiveProxy, req, directFn)
+	send := func(r *http.Request) (*http.Response, error) {
+		if err := api.CheckPriceGuard(r.Context()); err != nil {
+			return nil, err
+		}
+		return directFn(r)
 	}
-	return directFn(req)
+	if t != nil && t.fallback != nil {
+		return t.fallback(storeID, effectiveProxy, req, send)
+	}
+	return send(req)
 }
 
 func (t *Transport) executeInSession(
@@ -254,12 +222,10 @@ func (t *Transport) executeInSession(
 	bodyBytes []byte,
 	skipPauseOnChallenge bool,
 ) (*http.Response, error) {
-	store, err := t.lookupStore(storeID, fallbackProxy)
-	if err != nil {
-		return nil, &api.VerificationRequiredError{Message: err.Error()}
-	}
-
-	cdpBaseURL, err := t.ensureSessionReady(ctx, store, s, false)
+	s.mu.Lock()
+	generation := s.generation
+	s.mu.Unlock()
+	store, cdpBaseURL, err := t.ensureSessionReady(ctx, storeID, fallbackProxy, s, generation)
 	if err != nil {
 		// Never fall back to direct Go HTTP when fingerprint browser routing is enabled.
 		return nil, &api.VerificationRequiredError{Message: err.Error()}
@@ -278,26 +244,31 @@ func (t *Transport) executeInSession(
 	}
 
 	canRetrySession := req.Method == http.MethodGet || req.Method == http.MethodHead
-	resp, targetID, fetchErr := t.dispatchFetch(ctx, s, cdpBaseURL, originIdx, origin, req, payload)
+	resp, targetID, fetchErr := t.dispatchFetch(ctx, storeID, s, cdpBaseURL, originIdx, origin, req, payload)
 	if fetchErr != nil && canRetrySession && ctx.Err() == nil {
 		// If the user closed the browser window or navigated the origin tab away,
 		// recover the store's fingerprint browser session once for idempotent read requests.
 		s.mu.Lock()
 		s.targets[originIdx] = ""
 		if !strings.HasPrefix(fetchErr.Error(), "antbrowser_fetch:") {
+			s.instance = nil
 			s.debugPort = 0
 			s.cdpBaseURL = ""
 		}
 		s.mu.Unlock()
 
-		if recoveredBase, recErr := t.ensureSessionReady(ctx, store, s, false); recErr == nil {
-			cdpBaseURL = recoveredBase
-			resp, targetID, fetchErr = t.dispatchFetch(ctx, s, cdpBaseURL, originIdx, origin, req, payload)
+		store, cdpBaseURL, err = t.ensureSessionReady(ctx, storeID, fallbackProxy, s, generation)
+		if err != nil {
+			return nil, &api.VerificationRequiredError{Message: err.Error()}
 		}
+		resp, targetID, fetchErr = t.dispatchFetch(ctx, storeID, s, cdpBaseURL, originIdx, origin, req, payload)
 	}
 	if fetchErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if errors.Is(fetchErr, api.ErrPriceChanged) {
+			return nil, fetchErr
 		}
 		if strings.HasPrefix(fetchErr.Error(), "antbrowser_fetch:") {
 			code := strings.TrimPrefix(fetchErr.Error(), "antbrowser_fetch:")
@@ -315,20 +286,16 @@ func (t *Transport) executeInSession(
 		}
 		_ = resp.Body.Close()
 		msg := fmt.Sprintf("店铺 [%s] 的指纹浏览器实例触发 Cloudflare 验证，请在该店铺浏览器窗口完成验证后点击“检查并恢复”", firstNonEmpty(store.Name, store.ID))
-		s.mu.Lock()
-		s.needsVerification = true
-		s.verificationMessage = msg
-		s.mu.Unlock()
+		t.mgr.setVerification(storeID, true, true, msg)
 		if targetID != "" {
 			navigateAndActivateTarget(context.Background(), cdpBaseURL, targetID, origin+takealotInitialPaths[originIdx])
 		}
-		t.notifyVerification(storeID, true, msg)
 		return nil, &api.VerificationRequiredError{Message: msg}
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized && !skipPauseOnChallenge {
 		msg := fmt.Sprintf("店铺 [%s] 授权已失效 (HTTP 401)，请更新 Authorization 后检查连接", firstNonEmpty(store.Name, store.ID))
-		t.notifyVerification(storeID, true, msg)
+		t.mgr.setVerification(storeID, true, true, msg)
 	}
 	return resp, nil
 }
@@ -340,44 +307,87 @@ func (t *Transport) lookupStore(storeID, fallbackProxy string) (StoreRef, error)
 	return StoreRef{ID: storeID, Name: storeID, ProxyURL: fallbackProxy}, nil
 }
 
-func (t *Transport) ensureSessionReady(ctx context.Context, store StoreRef, s *transportSession, force bool) (string, error) {
+func (t *Transport) ensureSessionReady(ctx context.Context, storeID, fallbackProxy string, s *transportSession, generation uint64) (StoreRef, string, error) {
+	lock := t.mgr.lockStore(storeID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// Look up the current route under the launch lock on every attempt. A
+	// reset invalidates even a read that was already waiting to recover.
 	s.mu.Lock()
+	changed := s.generation != generation
+	s.mu.Unlock()
+	if changed {
+		return StoreRef{}, "", errInstanceChanged
+	}
+	store, err := t.lookupStore(storeID, fallbackProxy)
+	if err != nil {
+		return StoreRef{}, "", err
+	}
+	if store.ID != storeID {
+		return StoreRef{}, "", errInstanceChanged
+	}
+	// A node ID can outlive a subscription change or a restarted listener.
+	// Resolve before reusing the browser and compare the actual endpoint.
+	runtimeCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
+	defer cancel()
+	resolved, err := t.mgr.resolveStoreForLaunch(runtimeCtx, store)
+	if err != nil {
+		t.ResetStore(store.ID)
+		return store, "", fmt.Errorf("代理线路不可用（已阻止直连防关联）: %w", err)
+	}
+	s.mu.Lock()
+	if s.generation != generation {
+		s.mu.Unlock()
+		return store, "", errInstanceChanged
+	}
 	cachedURL := s.cdpBaseURL
+	cachedInstance, cachedPort := s.instance, s.debugPort
 	cachedProfile := s.profileID
 	cachedProxy := s.proxyURL
 	cachedNodeID := s.proxyNodeID
 	s.mu.Unlock()
 
-	proxyChanged := cachedURL != "" && (cachedProxy != strings.TrimSpace(store.ProxyURL) || cachedNodeID != strings.TrimSpace(store.ProxyNodeID))
+	proxyChanged := cachedURL != "" && (cachedProxy != resolved.ProxyURL || cachedNodeID != resolved.ProxyNodeID)
 	profileChanged := cachedURL != "" && store.AntProfileID != "" && cachedProfile != store.AntProfileID
 
-	if cachedURL != "" && !force && !proxyChanged && !profileChanged {
-		return cachedURL, nil
+	if cachedURL != "" && !proxyChanged && !profileChanged &&
+		t.mgr.embedded.current(store.ID, cachedInstance, cachedPort) {
+		return store, cachedURL, nil
 	}
 
-	runtimeCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
-	defer cancel()
-	info, err := t.mgr.EnsureRuntimeSession(runtimeCtx, store, proxyChanged, t.saveBinding)
+	info, err := t.mgr.startRuntimeLocked(runtimeCtx, resolved, proxyChanged, t.saveBinding)
 	if err != nil {
-		return "", fmt.Errorf("无法通过内置指纹浏览器发起请求（已阻止直连防关联）: %w", err)
+		return store, "", fmt.Errorf("无法通过内置指纹浏览器发起请求（已阻止直连防关联）: %w", err)
 	}
 
+	instance := t.mgr.embedded.get(store.ID)
+	if !t.mgr.embedded.current(store.ID, instance, info.DebugPort) {
+		t.ResetStore(store.ID)
+		return store, "", errors.New("店铺浏览器实例已退出，请重新启动")
+	}
 	s.mu.Lock()
-	if s.debugPort != info.DebugPort || s.profileID != info.ProfileID || proxyChanged {
+	if s.generation != generation {
+		s.mu.Unlock()
+		return store, "", errInstanceChanged
+	}
+	if s.instance != instance || s.debugPort != info.DebugPort || s.profileID != info.ProfileID || proxyChanged {
 		s.targets = [2]string{}
 	}
+	s.instance = instance
 	s.profileID = info.ProfileID
-	s.proxyURL = strings.TrimSpace(store.ProxyURL)
-	s.proxyNodeID = strings.TrimSpace(store.ProxyNodeID)
+	s.proxyURL = resolved.ProxyURL
+	s.proxyNodeID = resolved.ProxyNodeID
 	s.debugPort = info.DebugPort
 	s.cdpBaseURL = info.CDPBaseURL
 	s.mu.Unlock()
 
-	return info.CDPBaseURL, nil
+	return store, info.CDPBaseURL, nil
 }
 
 func (t *Transport) dispatchFetch(
 	ctx context.Context,
+	storeID string,
 	s *transportSession,
 	cdpBaseURL string,
 	originIdx int,
@@ -386,8 +396,18 @@ func (t *Transport) dispatchFetch(
 	payload cdpFetchPayload,
 ) (*http.Response, string, error) {
 	s.mu.Lock()
+	instance, port := s.instance, s.debugPort
 	existingTarget := s.targets[originIdx]
 	s.mu.Unlock()
+	current := func() bool {
+		s.mu.Lock()
+		valid := s.instance == instance && s.cdpBaseURL == cdpBaseURL
+		s.mu.Unlock()
+		return valid && t.mgr.embedded.current(storeID, instance, port)
+	}
+	if !current() {
+		return nil, "", errInstanceChanged
+	}
 
 	evalCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
@@ -400,7 +420,7 @@ func (t *Transport) dispatchFetch(
 	s.targets[originIdx] = target.ID
 	s.mu.Unlock()
 
-	resp, err := evalFetchInPage(evalCtx, target.WebSocketDebuggerURL, req, payload)
+	resp, err := evalFetchInPage(evalCtx, target.WebSocketDebuggerURL, req, payload, current)
 	return resp, target.ID, err
 }
 
@@ -430,11 +450,7 @@ func (t *Transport) VerifyStore(ctx context.Context, storeID, auth string) error
 		}
 		resp, err := t.executeInSession(ctx, storeID, "", s, req, i, origin, nil, true)
 		if err != nil {
-			s.mu.Lock()
-			s.needsVerification = true
-			s.verificationMessage = err.Error()
-			s.mu.Unlock()
-			t.notifyVerification(storeID, true, err.Error())
+			t.mgr.setVerification(storeID, true, true, err.Error())
 			return err
 		}
 		body, readErr := io.ReadAll(resp.Body)
@@ -457,19 +473,11 @@ func (t *Transport) VerifyStore(ctx context.Context, storeID, auth string) error
 			} else if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 420 {
 				msg = "接口暂时限流，请稍后再检查"
 			}
-			s.mu.Lock()
-			s.needsVerification = true
-			s.verificationMessage = msg
-			s.mu.Unlock()
-			t.notifyVerification(storeID, true, msg)
+			t.mgr.setVerification(storeID, true, true, msg)
 			return fmt.Errorf("%s HTTP %d：%s", origin, resp.StatusCode, msg)
 		}
 	}
 
-	s.mu.Lock()
-	s.needsVerification = false
-	s.verificationMessage = ""
-	s.mu.Unlock()
-	t.notifyVerification(storeID, false, "指纹浏览器会话验证通过，运行中的任务将重新比价")
+	t.mgr.setVerification(storeID, true, false, "指纹浏览器会话验证通过，运行中的任务将重新比价")
 	return nil
 }

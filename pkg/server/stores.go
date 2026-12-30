@@ -33,7 +33,7 @@ func storeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &invalidType):
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "店铺数据格式错误"})
-	case errors.Is(err, db.ErrStoreConflict), errors.Is(err, errStoreBusy):
+	case errors.Is(err, db.ErrStoreConflict), errors.Is(err, errStoreBusy), errors.Is(err, db.ErrTargetConflict), errors.Is(err, errProxyChanged):
 		jsonResponse(w, http.StatusConflict, map[string]string{"error": err.Error()})
 	case errors.Is(err, db.ErrStoreID), errors.Is(err, db.ErrStoreName), errors.Is(err, errInvalidProxyNode):
 		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -47,6 +47,7 @@ func storeError(w http.ResponseWriter, err error) {
 var (
 	errStoreBusy        = errors.New("请先停止该店铺的跟价任务并等待跟卖结束，再更换授权或代理")
 	errInvalidProxyNode = errors.New("所选代理节点不存在或已被删除")
+	errProxyChanged     = errors.New("店铺代理配置已变化，请刷新店铺后重新选择代理")
 )
 
 func (s *Server) updateStore(id string, edit func(*db.Store) error) (db.Store, error) {
@@ -138,8 +139,15 @@ func (s *Server) handleStores(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		var payload json.RawMessage
 		var target struct {
-			ID      string  `json:"id"`
-			StoreID *string `json:"store_id"`
+			ID            string  `json:"id"`
+			StoreID       *string `json:"store_id"`
+			Name          *string `json:"name"`
+			ProxyURL      *string `json:"proxy_url"`
+			ExpectedProxy *struct {
+				NodeID    string  `json:"proxy_node_id"`
+				ManualURL *string `json:"proxy_url"`
+				HasManual bool    `json:"has_manual_proxy"`
+			} `json:"expected_proxy"`
 		}
 		if json.NewDecoder(r.Body).Decode(&payload) != nil || json.Unmarshal(payload, &target) != nil {
 			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "店铺数据格式错误"})
@@ -150,6 +158,15 @@ func (s *Server) handleStores(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		store, err := s.updateStore(target.ID, func(st *db.Store) error {
+			if old := target.ExpectedProxy; old != nil {
+				if old.NodeID != st.ProxyNodeID || old.HasManual != (strings.TrimSpace(st.ProxyURL) != "") ||
+					(old.ManualURL != nil && *old.ManualURL != st.ProxyURL) {
+					return errProxyChanged
+				}
+			} else if target.Name != nil && target.ProxyURL != nil && *target.ProxyURL != st.ProxyURL {
+				// Legacy full-form saves include the old URL even on a rename.
+				return errProxyChanged
+			}
 			return json.Unmarshal(payload, st)
 		})
 		if err != nil {

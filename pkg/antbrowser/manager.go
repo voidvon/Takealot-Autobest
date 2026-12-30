@@ -150,16 +150,17 @@ type TestResult struct {
 type BindCallback func(storeID, profileID, launchCode string) error
 
 type Manager struct {
-	mu            sync.Mutex
-	configPath    string
-	config        Config
-	locksMu       sync.Mutex
-	storeLocks    map[string]*sync.Mutex
+	mu               sync.Mutex
+	configPath       string
+	config           Config
+	locksMu          sync.Mutex
+	storeLocks       map[string]*sync.Mutex
 	kernel           *kernelManager
 	embedded         *embeddedRuntime
 	proxyResolver    ProxyResolverFunc
 	proxyLabeler     ProxyLabelerFunc
 	ipProbeEndpoints []ipProbeEndpoint
+	verification     verificationRouter
 }
 
 func NewManager(dataRoot string) (*Manager, error) {
@@ -227,11 +228,17 @@ func (m *Manager) ResolveStoreProxy(ctx context.Context, store StoreRef) (string
 }
 
 func (m *Manager) resolveStoreForLaunch(ctx context.Context, store StoreRef) (StoreRef, error) {
+	store.ProxyNodeID = strings.TrimSpace(store.ProxyNodeID)
+	store.ProxyURL = strings.TrimSpace(store.ProxyURL)
+	hasNode := store.ProxyNodeID != "" && store.ProxyNodeID != DirectProxyID
+	if strings.EqualFold(store.ProxyURL, DirectProxyURL) || store.ProxyURL == DirectProxyID {
+		store.ProxyURL = ""
+	}
 	m.mu.Lock()
 	resolver := m.proxyResolver
 	m.mu.Unlock()
 	if resolver == nil {
-		if strings.TrimSpace(store.ProxyNodeID) != "" && store.ProxyNodeID != DirectProxyID {
+		if hasNode {
 			return store, errors.New("代理池服务未就绪，无法解析所选代理节点")
 		}
 		return store, nil
@@ -239,6 +246,10 @@ func (m *Manager) resolveStoreForLaunch(ctx context.Context, store StoreRef) (St
 	resolvedURL, _, err := resolver(ctx, store.ProxyNodeID, store.ProxyURL)
 	if err != nil {
 		return store, err
+	}
+	resolvedURL = strings.TrimSpace(resolvedURL)
+	if (hasNode || store.ProxyURL != "") && (resolvedURL == "" || resolvedURL == DirectProxyID || strings.EqualFold(resolvedURL, DirectProxyURL)) {
+		return store, errors.New("代理节点未返回有效出口地址（已阻止直连防关联）")
 	}
 	store.ProxyURL = resolvedURL
 	return store, nil
@@ -266,6 +277,16 @@ func (m *Manager) PublicConfig() PublicConfig {
 }
 
 func (m *Manager) UpdateConfig(patch ConfigPatch) (PublicConfig, error) {
+	m.verification.mu.Lock()
+	defer m.verification.mu.Unlock()
+	updated, changed, err := m.updateConfig(patch)
+	if changed {
+		m.verification.switchLocked(updated.RouteAPITraffic)
+	}
+	return updated, err
+}
+
+func (m *Manager) updateConfig(patch ConfigPatch) (PublicConfig, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	next := m.config
@@ -281,7 +302,7 @@ func (m *Manager) UpdateConfig(patch ConfigPatch) (PublicConfig, error) {
 	if patch.SellerURL != nil {
 		sellerURL, err := ValidateSellerURL(*patch.SellerURL)
 		if err != nil {
-			return m.config.Public(), err
+			return m.config.Public(), false, err
 		}
 		next.SellerURL = sellerURL
 	}
@@ -289,19 +310,20 @@ func (m *Manager) UpdateConfig(patch ConfigPatch) (PublicConfig, error) {
 		next.RouteAPITraffic = *patch.RouteAPITraffic
 	}
 	if !next.OpenWorkspace && !next.OpenSellerPortal {
-		return m.config.Public(), errors.New("请至少选择一个启动打开页面（本地工作台或卖家后台）")
+		return m.config.Public(), false, errors.New("请至少选择一个启动打开页面（本地工作台或卖家后台）")
 	}
 	if m.configPath != "" {
 		raw, err := json.MarshalIndent(next, "", "  ")
 		if err != nil {
-			return m.config.Public(), err
+			return m.config.Public(), false, err
 		}
 		if err := localstate.WriteFile(m.configPath, raw, 0600); err != nil {
-			return m.config.Public(), fmt.Errorf("保存指纹浏览器配置失败: %w", err)
+			return m.config.Public(), false, fmt.Errorf("保存指纹浏览器配置失败: %w", err)
 		}
 	}
+	changed := m.config.RouteAPITraffic != next.RouteAPITraffic
 	m.config = next
-	return next.Public(), nil
+	return next.Public(), changed, nil
 }
 
 func (m *Manager) TestConnection(_ context.Context, override *ConfigPatch) TestResult {
@@ -402,9 +424,14 @@ func (m *Manager) EnsureRuntimeSession(ctx context.Context, store StoreRef, forc
 	if err != nil {
 		return nil, err
 	}
+	return m.startRuntimeLocked(ctx, resolvedStore, forceRestart, saveBinding)
+}
+
+// The caller holds the store lock and has already resolved the proxy.
+func (m *Manager) startRuntimeLocked(ctx context.Context, store StoreRef, forceRestart bool, saveBinding BindCallback) (*RuntimeSessionInfo, error) {
 	cfg := m.Config()
 	chromePath, _ := m.kernel.FindExecutable(cfg.ChromePath)
-	res, err := m.embedded.startOrReuse(ctx, chromePath, resolvedStore, nil, forceRestart, false, saveBinding)
+	res, err := m.embedded.startOrReuse(ctx, chromePath, store, nil, forceRestart, false, saveBinding)
 	if err != nil {
 		return nil, err
 	}

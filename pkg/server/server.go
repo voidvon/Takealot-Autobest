@@ -796,9 +796,10 @@ func (s *Server) handleTargetPrices(w http.ResponseWriter, r *http.Request, stor
 	}
 	var req struct {
 		Items []struct {
-			Key      string `json:"key"`
-			MinPrice int    `json:"min_price"`
-			MaxPrice int    `json:"max_price"`
+			Key      string                 `json:"key"`
+			MinPrice int                    `json:"min_price"`
+			MaxPrice int                    `json:"max_price"`
+			Expected *config.TargetSnapshot `json:"expected,omitempty"`
 		} `json:"items"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Items) == 0 {
@@ -828,9 +829,13 @@ func (s *Server) handleTargetPrices(w http.ResponseWriter, r *http.Request, stor
 			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "底价须大于 0，封顶价不能低于底价"})
 			return
 		}
-		targets[item.Key] = config.Target{MinPrice: item.MinPrice, MaxPrice: item.MaxPrice}
+		targets[item.Key] = config.Target{MinPrice: item.MinPrice, MaxPrice: item.MaxPrice, Expected: item.Expected}
 	}
 	if err := s.db.SaveStoreTargetPrices(store.ID, targets); err != nil {
+		if errors.Is(err, db.ErrTargetConflict) {
+			storeError(w, err)
+			return
+		}
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "规格底价保存失败"})
 		return
 	}
@@ -848,12 +853,29 @@ func (s *Server) handleRepriceStart(w http.ResponseWriter, r *http.Request, stor
 	jsonResponse(w, http.StatusOK, map[string]any{"success": ok, "message": msg})
 }
 
+// Older clients sent an empty POST. It can only pause, never resume a store.
+func requestedPause(r *http.Request) (bool, error) {
+	req := struct {
+		Paused bool `json:"paused"`
+	}{Paused: true}
+	err := json.NewDecoder(r.Body).Decode(&req)
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	return req.Paused, err
+}
+
 func (s *Server) handleRepricePause(w http.ResponseWriter, r *http.Request, store *db.Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ok, msg := s.eng.PauseReprice(store.ID)
+	paused, err := requestedPause(r)
+	if err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "暂停状态格式错误"})
+		return
+	}
+	ok, msg := s.eng.SetRepricePaused(store.ID, paused)
 	jsonResponse(w, http.StatusOK, map[string]any{"success": ok, "message": msg})
 }
 
@@ -903,7 +925,12 @@ func (s *Server) handleRepricePauseAll(w http.ResponseWriter, r *http.Request) {
 		storeError(w, db.ErrStoreID)
 		return
 	}
-	results := s.eng.PauseAll()
+	paused, err := requestedPause(r)
+	if err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]string{"error": "暂停状态格式错误"})
+		return
+	}
+	results := s.eng.SetAllPaused(paused)
 	jsonResponse(w, http.StatusOK, map[string]any{"success": true, "results": results})
 }
 
@@ -1344,8 +1371,11 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 		if client == nil {
 			return
 		}
+		var guard func() bool
 		if req.SellingPrice != nil {
-			if err := s.validateSellingPrice(store.ID, client, req.OfferID, req.TSINID, *req.SellingPrice); err != nil {
+			var err error
+			guard, err = s.manualPriceGuard(store.ID, client, req.OfferID, req.TSINID, *req.SellingPrice)
+			if err != nil {
 				jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
 			}
@@ -1359,7 +1389,14 @@ func (s *Server) handleOfficialOfferUpdate(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		}
+		if guard != nil {
+			client = client.WithPriceGuard(guard)
+		}
 		if err := client.UpdateSingleOffer(offerID, payload); err != nil {
+			if errors.Is(err, api.ErrPriceChanged) {
+				jsonResponse(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
 			jsonResponse(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 			return
 		}
@@ -2307,14 +2344,16 @@ func (s *Server) handleOfferQuickUpdate(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if req.SellingPrice > 0 {
-		if err := s.validateSellingPrice(storeID, client, targetOfferID, req.TSIN, req.SellingPrice); err != nil {
+		guard, err := s.manualPriceGuard(storeID, client, targetOfferID, req.TSIN, req.SellingPrice)
+		if err != nil {
 			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-	}
-
-	if req.SellingPrice > 0 {
-		if err := client.UpdateOfferPrice(targetOfferID, req.SellingPrice); err != nil {
+		if err := client.UpdateOfferPriceIfCurrent(targetOfferID, req.SellingPrice, guard); err != nil {
+			if errors.Is(err, api.ErrPriceChanged) {
+				jsonResponse(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
 			jsonResponse(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}

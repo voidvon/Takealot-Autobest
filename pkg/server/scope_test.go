@@ -245,3 +245,55 @@ func TestRunningStoreConnectionCannotBeReplacedFromAnotherWindow(t *testing.T) {
 		t.Fatal("accepted previous seller name after credential change")
 	}
 }
+
+func TestRepeatedPauseNeverResumesAnotherWindow(t *testing.T) {
+	s := workspaceServer(t)
+	for _, id := range []string{"default", "branch"} {
+		if err := s.db.SaveStore(db.Store{ID: id, Name: id, Authorization: "fixture"}); err != nil {
+			t.Fatal(err)
+		}
+		workspaceRequest(t, s, "POST", "reprice/start", "", 200, id)
+		defer s.eng.StopReprice(id)
+	}
+	check := func(id string, paused bool) {
+		t.Helper()
+		if st := s.eng.GetStatus(id); !st.IsRunning || st.IsPaused != paused {
+			t.Fatalf("store %s expected paused=%v got %+v", id, paused, st)
+		}
+	}
+	for _, body := range []string{"", "", `{"paused":true}`} {
+		workspaceRequest(t, s, "POST", "reprice/pause", body, 200, "branch")
+		check("branch", true)
+		check("default", false)
+	}
+	workspaceRequest(t, s, "POST", "reprice/start", "", 200, "branch")
+	check("branch", true)
+	for _, paused := range []string{"true", "true", "false", "false"} {
+		workspaceRequest(t, s, "POST", "reprice/pause_all", `{"paused":`+paused+`}`, 200, "all")
+		check("default", paused == "true")
+		check("branch", paused == "true")
+	}
+	workspaceRequest(t, s, "POST", "reprice/pause", `{"paused":true}`, 200, "branch")
+	workspaceRequest(t, s, "POST", "reprice/pause", `{"paused":"false"}`, 400, "branch")
+	check("branch", true)
+	workspaceRequest(t, s, "POST", "reprice/pause", `{"paused":false}`, 200, "branch")
+	check("branch", false)
+}
+
+func TestStaleStoreEditPreservesProxy(t *testing.T) {
+	s := workspaceServer(t)
+	workspaceRequest(t, s, "PUT", "stores", `{"id":"branch","proxy_url":"http://127.0.0.1:23456"}`, 200, "branch")
+	// A legacy full form and a modern conflicting edit must both be rejected.
+	workspaceRequest(t, s, "PUT", "stores", `{"id":"branch","name":"Stale","proxy_url":"","interval_minutes":13}`, 409, "branch")
+	workspaceRequest(t, s, "PUT", "stores", `{"id":"branch","proxy_url":"http://127.0.0.1:5555","expected_proxy":{"proxy_url":"","proxy_node_id":"","has_manual_proxy":false}}`, 409, "branch")
+	workspaceRequest(t, s, "PUT", "stores", `{"id":"branch","proxy_node_id":"","expected_proxy":{"proxy_node_id":"","has_manual_proxy":false}}`, 409, "branch")
+	workspaceRequest(t, s, "PUT", "stores", `{"id":"branch","name":"Renamed"}`, 200, "branch")
+	store, err := s.db.GetStore("branch")
+	if err != nil || store.Name != "Renamed" || store.IntervalMinutes != 11 || store.ProxyURL != "http://127.0.0.1:23456" {
+		t.Fatalf("lost saved route: %+v %v", store, err)
+	}
+	workspaceRequest(t, s, "PUT", "stores", `{"id":"branch","proxy_url":"","expected_proxy":{"proxy_url":"http://127.0.0.1:23456","proxy_node_id":"","has_manual_proxy":true}}`, 200, "branch")
+	if st, err := s.db.GetStore("branch"); err != nil || st.ProxyURL != "" {
+		t.Fatal("explicit direct mode did not persist")
+	}
+}

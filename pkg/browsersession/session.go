@@ -404,6 +404,9 @@ func (m *Manager) fetch(req *http.Request, s *session) (*http.Response, error) {
 	script := fmt.Sprintf(fetchScript, string(args))
 	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
 	defer cancel()
+	if err := api.CheckPriceGuard(ctx); err != nil {
+		return nil, err
+	}
 	raw, err := m.driver.Eval(ctx, s.ids[index], script)
 	if err != nil {
 		return nil, errors.New("浏览器请求执行失败；请检查网络，写入结果需回读确认")

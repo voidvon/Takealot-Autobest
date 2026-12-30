@@ -28,6 +28,7 @@ func TestRepriceCycleHonorsSavedFloor(t *testing.T) {
 		unidentifiedQuote bool
 		editAtSubmit      bool
 		legacyDuplicate   bool
+		oldLink           bool
 		wantPrice         int
 	}{
 		{name: "platform price change preserves floor and recovers", current: 120, floor: 210, competitor: 119, wantPrice: 210},
@@ -41,6 +42,8 @@ func TestRepriceCycleHonorsSavedFloor(t *testing.T) {
 		{name: "conflicting limits prevent write", current: 120, floor: 210, competitor: 119, max: 200},
 		{name: "missing floor prevents write", current: 300, floor: 0, competitor: 119},
 		{name: "stale legacy floor cannot override canonical floor", current: 300, floor: 210, competitor: 119, legacyDuplicate: true, wantPrice: 210},
+		{name: "only live link can update the offer", current: 300, floor: 210, competitor: 121, oldLink: true, wantPrice: 210},
+		{name: "old link cannot revive disabled offer", current: 300, floor: 210, competitor: 121, oldLink: true, deselect: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -55,6 +58,12 @@ func TestRepriceCycleHonorsSavedFloor(t *testing.T) {
 			}
 			const key = "100368112/98946292"
 			target := config.Target{Selected: true, MinPrice: tc.floor, MaxPrice: tc.max}
+			if tc.oldLink {
+				target.Selected = !tc.deselect
+				if err := database.SaveStoreTargets(store.ID, map[string]config.Target{"100368112/333": {Selected: true, MinPrice: 100}}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			saveEdit := func() {
 				target.Selected = !tc.deselect
 				if tc.newFloor > 0 {

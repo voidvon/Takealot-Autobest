@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -241,6 +242,12 @@ func (e *Engine) RunFollowBatch(storeID string, items []FollowItem) (bool, strin
 	if store, err := e.db.GetStore(storeID); err != nil || store == nil {
 		return false, "店铺不存在"
 	}
+	// Capture all variants before handing work to the background goroutine.
+	// Later entries can wait many minutes behind the first listing.
+	targets, err := e.db.LoadStoreTargets(storeID)
+	if err != nil {
+		return false, "读取监控配置失败，未启动跟卖"
+	}
 	w := e.getOrCreateWorker(storeID)
 	w.mu.Lock()
 	if w.followRunning {
@@ -249,11 +256,11 @@ func (e *Engine) RunFollowBatch(storeID string, items []FollowItem) (bool, strin
 	}
 	w.followRunning = true
 	w.mu.Unlock()
-	go e.executeFollowBatch(w, append([]FollowItem(nil), items...))
+	go e.executeFollowBatch(w, append([]FollowItem(nil), items...), targets)
 	return true, "跟卖任务已在后台启动"
 }
 
-func (e *Engine) executeFollowBatch(w *StoreWorker, items []FollowItem) {
+func (e *Engine) executeFollowBatch(w *StoreWorker, items []FollowItem, targets map[string]config.Target) {
 	defer func() {
 		w.mu.Lock()
 		w.followRunning = false
@@ -276,6 +283,12 @@ func (e *Engine) executeFollowBatch(w *StoreWorker, items []FollowItem) {
 		if err != nil || !positiveFollowID(item.TSINID) {
 			continue
 		}
+		key := item.TSINID + "/" + plid
+		target, ok := targets[key]
+		if !ok {
+			target = targets[item.TSINID]
+		}
+		expected := config.TargetSnapshot{Selected: target.Selected, MinPrice: target.MinPrice, MaxPrice: target.MaxPrice}
 		// Revalidate identity and availability at execution time. Client-supplied GTINs are never used.
 		results, err := client.GetMPVByPLID(plid)
 		if err != nil {
@@ -309,7 +322,15 @@ func (e *Engine) executeFollowBatch(w *StoreWorker, items []FollowItem) {
 		if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
 			return
 		}
-		if err := client.CreateOffer(matched.GTIN, price, -1); err != nil {
+		if item.MinPrice < expected.MinPrice || (expected.MaxPrice > 0 && (item.MaxPrice == 0 || item.MaxPrice > expected.MaxPrice)) {
+			e.Log(fmt.Sprintf("TSIN %s 跟卖价格范围超出已保存的保护范围，已跳过，请核对底价与封顶价", item.TSINID), "WARN", store.ID, store.Name)
+			continue
+		}
+		current := func() bool {
+			saved, err := e.db.LoadTargetSnapshot(store.ID, key)
+			return err == nil && saved == expected
+		}
+		if err := client.WithPriceGuard(current).CreateOffer(matched.GTIN, price, -1); err != nil {
 			_ = e.db.RecordStoreFollow(store.ID, item.URL, item.TSINID, plid, matched.GTIN, item.Stock, item.MinPrice, "FAILED", err.Error())
 			e.Log(fmt.Sprintf("❌ TSIN %s 上架失败: %v", item.TSINID, err), "ERROR", store.ID, store.Name)
 			continue
@@ -318,9 +339,14 @@ func (e *Engine) executeFollowBatch(w *StoreWorker, items []FollowItem) {
 		w.mu.Lock()
 		w.totalFollowed++
 		w.mu.Unlock()
-		key := item.TSINID + "/" + plid
 		// Persist each success immediately, so a later membership failure cannot lose earlier floors.
-		if err := e.db.SaveStoreTargets(store.ID, map[string]config.Target{key: {Selected: true, MinPrice: item.MinPrice, MaxPrice: item.MaxPrice}}); err != nil {
+		limits := config.Target{Selected: true, MinPrice: item.MinPrice, MaxPrice: item.MaxPrice, Expected: &expected}
+		if err := e.db.SaveStoreTargets(store.ID, map[string]config.Target{key: limits}); errors.Is(err, db.ErrTargetConflict) {
+			message := fmt.Sprintf("TSIN %s 已上架，但监控配置已变化。已保留最新配置，请核对平台售价和监控状态", item.TSINID)
+			_ = e.db.RecordStoreFollow(store.ID, item.URL, item.TSINID, plid, matched.GTIN, item.Stock, item.MinPrice, "SUCCESS", message)
+			e.Log(message, "WARN", store.ID, store.Name)
+			continue
+		} else if err != nil {
 			e.Log(fmt.Sprintf("❌ TSIN %s 已上架，但独立底价保存失败，请手动补录: %v", item.TSINID, err), "ERROR", store.ID, store.Name)
 			return
 		}
@@ -338,5 +364,5 @@ func (e *Engine) executeFollowBatch(w *StoreWorker, items []FollowItem) {
 		e.Log(fmt.Sprintf("🎉 成功上架 TSIN %s | %s", item.TSINID, message), "SUCCESS", store.ID, store.Name)
 		time.Sleep(1500 * time.Millisecond)
 	}
-	e.Log(fmt.Sprintf("🏁 店铺 [%s] 批量跟卖完成，成功 %d 个规格，已分别保存监控底价", store.Name, successCount), "SUCCESS", store.ID, store.Name)
+	e.Log(fmt.Sprintf("🏁 店铺 [%s] 批量跟卖完成，成功上架 %d 个规格", store.Name, successCount), "SUCCESS", store.ID, store.Name)
 }

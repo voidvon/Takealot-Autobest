@@ -225,9 +225,7 @@ func (e *Engine) StartReprice(storeID string) (bool, string) {
 
 	if w.isRunning {
 		if w.isPaused {
-			w.isPaused = false
-			e.Log("▶️ 自动改价监控已从暂停状态恢复", "INFO", w.storeID, w.storeName)
-			return true, "已恢复运行"
+			return false, "监控已暂停，请点击恢复"
 		}
 		return false, "监控已在运行中"
 	}
@@ -242,7 +240,23 @@ func (e *Engine) StartReprice(storeID string) (bool, string) {
 	return true, "监控已成功启动"
 }
 
+func (w *StoreWorker) setPausedLocked(paused bool) {
+	w.isPaused = paused
+	w.nextRunTime = time.Time{}
+	if paused && w.cancelCycle != nil {
+		w.cancelCycle()
+	}
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (e *Engine) PauseReprice(storeID string) (bool, string) {
+	return e.SetRepricePaused(storeID, true)
+}
+
+func (e *Engine) SetRepricePaused(storeID string, paused bool) (bool, string) {
 	if strings.TrimSpace(storeID) == "" || storeID == "all" {
 		return false, "请选择有效店铺"
 	}
@@ -253,17 +267,20 @@ func (e *Engine) PauseReprice(storeID string) (bool, string) {
 	if !w.isRunning {
 		return false, "监控未在运行"
 	}
-	if w.verificationRequired {
+	if !paused && w.verificationRequired {
 		return false, "请先在访问会话中完成验证并检查连接"
 	}
-	if w.membershipVerificationRequired {
+	if !paused && w.membershipVerificationRequired {
 		return false, "正在等待会员服务验证，验证成功后将自动继续巡检"
 	}
-	w.isPaused = !w.isPaused
 	statusStr := "已暂停"
-	if !w.isPaused {
+	if !paused {
 		statusStr = "已恢复"
 	}
+	if w.isPaused == paused {
+		return true, "监控" + statusStr
+	}
+	w.setPausedLocked(paused)
 	e.Log(fmt.Sprintf("⏸️ 店铺 [%s] 监控状态变更: %s", w.storeName, statusStr), "WARN", w.storeID, w.storeName)
 	return true, fmt.Sprintf("监控%s", statusStr)
 }
@@ -418,6 +435,10 @@ func (e *Engine) StopAll() []string {
 }
 
 func (e *Engine) PauseAll() []string {
+	return e.SetAllPaused(true)
+}
+
+func (e *Engine) SetAllPaused(paused bool) []string {
 	results := []string{}
 	if e.db == nil {
 		return results
@@ -432,7 +453,7 @@ func (e *Engine) PauseAll() []string {
 		running := w.isRunning
 		w.mu.RUnlock()
 		if running {
-			_, msg := e.PauseReprice(st.ID)
+			_, msg := e.SetRepricePaused(st.ID, paused)
 			results = append(results, fmt.Sprintf("[%s]: %s", st.Name, msg))
 		}
 	}
@@ -644,12 +665,16 @@ func (e *Engine) repriceLoop(ctx context.Context, w *StoreWorker) {
 		}
 
 		w.mu.Lock()
+		if ctx.Err() != nil {
+			w.mu.Unlock()
+			return
+		}
 		w.lastRunTime = time.Now()
 		w.nextRunTime = time.Time{} // No countdown while this cycle is still running.
 		isPaused := w.isPaused
 		cycleCtx, cancelCycle := context.WithCancel(ctx)
 		w.cancelCycle = cancelCycle
-		if w.verificationRequired || w.membershipVerificationRequired {
+		if isPaused || w.verificationRequired || w.membershipVerificationRequired {
 			cancelCycle()
 		}
 		w.mu.Unlock()
@@ -665,12 +690,12 @@ func (e *Engine) repriceLoop(ctx context.Context, w *StoreWorker) {
 		cancelCycle()
 
 		w.mu.Lock()
-		w.cancelCycle = nil
 		if ctx.Err() != nil {
 			w.mu.Unlock()
 			return
 		}
-		if w.verificationRequired || w.membershipVerificationRequired || cycleCanceled {
+		w.cancelCycle = nil
+		if w.isPaused || w.verificationRequired || w.membershipVerificationRequired || cycleCanceled {
 			w.mu.Unlock()
 			continue
 		}
@@ -816,6 +841,7 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 	publicVariantCache := make(map[string]*api.PublicBuybox)
 	publicErrors := make(map[string]error)
 	mpvRateLimited := false
+	processedOffers := make(map[string]bool)
 
 	for key := range activeTargets {
 		select {
@@ -826,24 +852,12 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 		w.mu.RLock()
 		isPaused := w.isPaused
 		w.mu.RUnlock()
-		for isPaused {
-			time.Sleep(1 * time.Second)
-			w.mu.RLock()
-			isPaused = w.isPaused
-			w.mu.RUnlock()
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
+		if isPaused {
+			return
 		}
 
-		parts := strings.Split(key, "/")
-		tsinID := parts[0]
-		plid := ""
-		if len(parts) > 1 {
-			plid = parts[1]
-		}
+		tsinID, configuredPLID, canonical := strings.Cut(key, "/")
+		var plid string
 
 		var curPrice int
 		var offerID string
@@ -889,6 +903,17 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 			}
 			imageURL = curOffer.TSIN.ImageURL
 		}
+
+		// A relisted TSIN can leave multiple TSIN/PLID rows in the cache.
+		// Never apply an old link's selection or limits to the live offer.
+		if canonical && (plid == "" || plid != configuredPLID) {
+			e.Log(fmt.Sprintf("监控配置 %s 与当前商品链接不符或无法确认，已跳过，请同步商品并核对底价", key), "WARN", store.ID, store.Name)
+			continue
+		}
+		if offerID == "" || offerID == "0" || processedOffers[offerID] {
+			continue
+		}
+		processedOffers[offerID] = true
 
 		owner, err := e.db.ClaimRepriceProduct(w.storeID, tsinID, plid)
 		if err != nil {
@@ -1042,13 +1067,12 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 			if e.membershipChecker != nil && !e.membershipChecker.IsValid() {
 				return
 			}
-			// 会员校验也可能等待网络，提交前再次确认，配置变化后丢弃本次旧决策。
-			latest, err := e.db.LoadStoreTarget(w.storeID, key)
-			if err != nil || !latest.Selected || latest.MinPrice != minPrice || latest.MaxPrice != target.MaxPrice || newPrice < latest.MinPrice {
-				e.Log(fmt.Sprintf("⚠️ 提交前监控配置已变化或无法读取，跳过旧调价决策 (TSIN: %s)", tsinID), "WARN", w.storeID, store.Name)
-				continue
+			current := func() bool {
+				latest, err := e.db.LoadStoreTarget(w.storeID, key)
+				return err == nil && latest.Selected && latest.MinPrice == minPrice && latest.MaxPrice == target.MaxPrice &&
+					newPrice >= latest.MinPrice && (latest.MaxPrice == 0 || newPrice <= latest.MaxPrice)
 			}
-			if err := apiClient.UpdateOfferPrice(offerID, newPrice); err == nil {
+			if err := apiClient.UpdateOfferPriceIfCurrent(offerID, newPrice, current); err == nil {
 				w.mu.Lock()
 				w.totalRepriced++
 				w.mu.Unlock()
@@ -1069,6 +1093,8 @@ func (e *Engine) executeRepriceCycle(ctx context.Context, w *StoreWorker) {
 
 				e.Log(fmt.Sprintf("✅ [调价成功] %s... (TSIN:%s) | 原价: R%d -> 新价: R%d | 原因: %s",
 					truncate(title, 22), tsinID, curPrice, newPrice, actionDesc), "SUCCESS", w.storeID, store.Name)
+			} else if errors.Is(err, api.ErrPriceChanged) {
+				e.Log(fmt.Sprintf("⚠️ %v (TSIN: %s)", err, tsinID), "WARN", store.ID, store.Name)
 			} else {
 				e.Log(fmt.Sprintf("❌ [调价失败] %s...: %v", truncate(title, 22), err), "ERROR", w.storeID, store.Name)
 			}

@@ -55,7 +55,12 @@ export const RepricerTab: React.FC = () => {
       offer.min_price !== saved.min_price || offer.max_price !== saved.max_price
   }), [offers, savedOffers])
   const hasChanges = changedOffers.length > 0
-  const [variantOffers, setVariantOffers] = useState<OfferViewModel[] | null>(null)
+  // A pending sync may replace the list while the dialog is open. Keep the
+  // original saved values separate from the editable (possibly dirty) rows.
+  const [variantEditor, setVariantEditor] = useState<{
+    offers: OfferViewModel[]
+    baseline: OfferViewModel[]
+  } | null>(null)
   // Use the full store list, so a search cannot hide sibling variants from the dialog.
   const productVariants = useMemo(() => {
     const groups = new Map<string, OfferViewModel[]>()
@@ -207,7 +212,7 @@ export const RepricerTab: React.FC = () => {
     }
     setSavingTargets(true)
     try {
-      const res = await api.saveTargets(changedOffers)
+      const res = await api.saveTargets(changedOffers, savedOffers)
       if (res.success) {
         setSavedOffers(offers)
         toast.success('监控配置已保存', '监控配置已成功保存并立即生效！')
@@ -221,10 +226,10 @@ export const RepricerTab: React.FC = () => {
   }
 
   const handleSaveVariantPrices = async (prices: VariantPriceConfig[]) => {
-    if (!variantOffers?.length) return
-    const storeID = variantOffers[0].store_id
+    if (!variantEditor?.offers.length) return
+    const storeID = variantEditor.offers[0].store_id
     if (!storeID) throw new Error('缺少规格所属的店铺')
-    const res = await api.saveVariantPrices(prices, storeID)
+    const res = await api.saveVariantPrices(prices, storeID, variantEditor.baseline)
     if (!res.success) throw new Error(res.message)
     const saved = new Map(prices.map((price) => [price.key, price]))
     const applyPrices = (previous: OfferViewModel[]) => previous.map((offer) => {
@@ -696,7 +701,7 @@ export const RepricerTab: React.FC = () => {
                       <TableCell className="text-center">
                         {hasVariants ? (
                           <div className="space-y-1.5">
-                            <Button variant="outline" size="sm" onClick={() => setVariantOffers(siblings)}
+                            <Button variant="outline" size="sm" onClick={() => setVariantEditor({ offers: siblings, baseline: savedOffers })}
                               className="gap-1.5 text-xs" aria-label={`配置规格价格 PLID ${item.plid}`}>
                               <SlidersHorizontal className="h-3.5 w-3.5" />
                               配置规格价格（{siblings.length}）
@@ -958,8 +963,8 @@ export const RepricerTab: React.FC = () => {
         plid={previewImage.plid}
       />
 
-      {variantOffers && (
-        <VariantPriceDialog offers={variantOffers} onClose={() => setVariantOffers(null)} onSave={handleSaveVariantPrices} />
+      {variantEditor && (
+        <VariantPriceDialog offers={variantEditor.offers} onClose={() => setVariantEditor(null)} onSave={handleSaveVariantPrices} />
       )}
 
       {/* Manual Quick Edit Modal */}

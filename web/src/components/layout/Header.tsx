@@ -175,7 +175,7 @@ export const Header: React.FC<HeaderProps> = ({
                   variant="outline"
                   size="sm"
                   onClick={onPauseReprice}
-                  disabled={status.is_paused && (status.membership_verification_required || status.verification_required)}
+                  disabled={!overview && status.is_paused && (status.membership_verification_required || status.verification_required)}
                   loading={loadingAction}
                   className="gap-1.5 text-xs h-8"
                 >
@@ -187,7 +187,7 @@ export const Header: React.FC<HeaderProps> = ({
                   ) : (
                     <>
                       <Pause className="h-3 w-3 fill-current" />
-                      <span>{overview ? '切换全部暂停状态' : '暂停'}</span>
+                      <span>{overview ? '全部暂停' : '暂停'}</span>
                     </>
                   )}
                 </Button>

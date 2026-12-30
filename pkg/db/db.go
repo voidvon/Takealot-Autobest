@@ -696,6 +696,46 @@ func (d *DB) SaveBatchTargets(groups map[string]map[string]config.Target) error 
 	return d.saveTargetGroups(groups, true)
 }
 
+var ErrTargetConflict = errors.New("监控配置已在其他窗口更新，本次修改未保存。请刷新列表后重新核对底价和勾选状态")
+
+// Use the same canonical-then-legacy lookup before dispatch and inside the
+// transaction that saves a successful listing. Missing rows display as zero.
+func readTargetSnapshot(q interface{ QueryRow(string, ...any) *sql.Row }, storeID, key string) (config.TargetSnapshot, error) {
+	tsin, _, _ := strings.Cut(key, "/")
+	var saved config.TargetSnapshot
+	err := q.QueryRow(`SELECT selected, min_price, max_price FROM reprice_targets
+		WHERE store_id = ? AND target_key IN (?, ?)
+		ORDER BY (target_key = ?) DESC LIMIT 1`, storeID, key, tsin, key).
+		Scan(&saved.Selected, &saved.MinPrice, &saved.MaxPrice)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return saved, err
+}
+
+func (d *DB) LoadTargetSnapshot(storeID, key string) (config.TargetSnapshot, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return readTargetSnapshot(d.conn, storeID, key)
+}
+
+// Check the entire group before modifying any aliases.
+func checkTargetSnapshots(tx *sql.Tx, storeID string, targets map[string]config.Target) error {
+	for key, target := range targets {
+		if target.Expected == nil { // Legacy imports and callers without an editor.
+			continue
+		}
+		saved, err := readTargetSnapshot(tx, storeID, key)
+		if err != nil {
+			return err
+		}
+		if saved != *target.Expected {
+			return fmt.Errorf("%w（规格 %s）", ErrTargetConflict, key)
+		}
+	}
+	return nil
+}
+
 func (d *DB) saveTargetGroups(groups map[string]map[string]config.Target, requireStores bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -731,6 +771,9 @@ func (d *DB) saveTargetGroups(groups map[string]map[string]config.Target, requir
 			if !exists {
 				return ErrStoreID
 			}
+		}
+		if err := checkTargetSnapshots(tx, storeID, targets); err != nil {
+			return err
 		}
 		canonicalTSINs := make(map[string]bool)
 		for key := range targets {
@@ -781,6 +824,9 @@ func (d *DB) SaveStoreTargetPrices(storeID string, targets map[string]config.Tar
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkTargetSnapshots(tx, storeID, targets); err != nil {
+		return err
+	}
 	for key, target := range targets {
 		if target.MinPrice <= 0 || target.MaxPrice < 0 || (target.MaxPrice > 0 && target.MaxPrice < target.MinPrice) {
 			return fmt.Errorf("规格 %s 的价格保护范围无效", key)
@@ -892,7 +938,7 @@ func (d *DB) LoadStoreTargets(storeID string) (map[string]config.Target, error) 
 		var key, stID string
 		var selInt, minP, maxP int
 		if err := rows.Scan(&key, &selInt, &minP, &maxP, &stID); err != nil {
-			continue
+			return nil, err
 		}
 		target := config.Target{
 			Selected: selInt == 1,
@@ -905,7 +951,7 @@ func (d *DB) LoadStoreTargets(storeID string) (map[string]config.Target, error) 
 		}
 		res[key] = target
 	}
-	return res, nil
+	return res, rows.Err()
 }
 
 func (d *DB) LoadTargets() (map[string]config.Target, error) {

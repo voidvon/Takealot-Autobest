@@ -48,7 +48,7 @@ test('late response bodies and chained writes are discarded after A → B → A'
     calls.push(init.headers['X-Store-Id'])
     return { ok: true, json: () => calls.length === 1 ? response : { source: 'current' } }
   })
-  const old = a.client.getOffers().then(() => a.client.saveTargets([]))
+  const old = a.client.getOffers().then(() => a.client.saveTargets([], []))
   await Promise.resolve()
   a.leave()
   const b = workspace('b')
@@ -67,13 +67,17 @@ test('overview never uses a single-store route without a row owner', async t => 
   const { client } = workspace('all')
   assert.throws(() => client.startReprice())
   assert.throws(() => client.getOfficialCustomerInvoices(79))
-  assert.throws(() => client.saveTargets([{ key: 'sku' }]))
+  assert.throws(() => client.saveTargets([{ key: 'sku' }], []))
   assert.throws(() => client.updateOfficialOffer(7, {}))
   await client.getOffers()
+  const baseline = [
+    { key: 'sku', store_id: 'b', selected: true, min_price: 50, max_price: 180 },
+    { key: 'sku', store_id: 'a', selected: false, min_price: 10, max_price: 20 },
+  ]
   await client.saveTargets([
     { key: 'sku', store_id: 'a', min_price: 12 },
     { key: 'sku', store_id: 'b', min_price: 72 },
-  ])
+  ], baseline)
   await client.updateOfficialOffer(7, { min_price: 29 }, 'b')
   await client.getOfficialCustomerInvoices(79, 'a')
   await client.batchReprice('stop')
@@ -86,6 +90,8 @@ test('overview never uses a single-store route without a row owner', async t => 
   ])
   assert.equal(calls[1].body.stores.a.sku.min_price, 12)
   assert.equal(calls[1].body.stores.b.sku.min_price, 72)
+  assert.deepEqual(calls[1].body.stores.a.sku.expected, { selected: false, min_price: 10, max_price: 20 })
+  assert.deepEqual(calls[1].body.stores.b.sku.expected, { selected: true, min_price: 50, max_price: 180 })
   assert.equal(calls[2].body.store_id, 'b')
 })
 
@@ -141,7 +147,8 @@ test('variant prices, follow preview and stock batches retain their owner', asyn
   await a.client.getAllOfficialOffers()
   await a.client.previewFollowBatch([{ url: 'PLID7' }])
   await a.client.createOfficialBatch([{ offer_id: 123 }], 'batch_leadtime_stock')
-  await overview.saveVariantPrices(prices, 'b')
+  const expected = { selected: true, min_price: 80, max_price: 260 }
+  await overview.saveVariantPrices(prices, 'b', [{ key: '123/7', store_id: 'b', ...expected }])
   assert.throws(() => a.client.saveVariantPrices(prices, 'b'))
   assert.throws(() => overview.saveVariantPrices(prices, 'all'))
   assert.throws(() => overview.previewFollowBatch([]))
@@ -154,7 +161,19 @@ test('variant prices, follow preview and stock batches retain their owner', asyn
     ['/api/official/offers/batch', 'a'],
     ['/api/targets/prices', 'b'],
   ])
-  assert.deepEqual(calls[3].body.items, prices)
+  assert.deepEqual(calls[3].body.items, [{ ...prices[0], expected }])
+})
+
+test('a selection-only save carries the original floor and rejects a missing baseline', async t => {
+  const calls = observe(t)
+  const { client } = workspace('a')
+  const original = { key: '111/222', store_id: 'a', selected: false, min_price: 100, max_price: 0 }
+  const edit = { ...original, selected: true }
+  await client.saveTargets([edit], [original])
+  assert.deepEqual(calls[0].body[edit.key].expected, { selected: false, min_price: 100, max_price: 0 })
+  assert.throws(() => client.saveTargets([edit], []), /刷新列表/)
+  assert.throws(() => client.saveVariantPrices([edit], 'a', []), /刷新列表/)
+  assert.equal(calls.length, 1)
 })
 
 test('ant browser launch, stop and verify enforce single-store scope', async t => {
@@ -173,4 +192,17 @@ test('ant browser launch, stop and verify enforce single-store scope', async t =
     ['/api/antbrowser/stop', 'a'],
   ])
   assert.deepEqual(calls[0].body, { target: 'seller' })
+})
+
+test('pause and resume send the intended final state for one or all stores', async t => {
+  const calls = observe(t)
+  const single = workspace('a').client
+  const all = workspace('all').client
+  await single.pauseReprice()
+  await single.pauseReprice(false)
+  await all.batchReprice('pause', true)
+  await all.batchReprice('pause', false)
+  assert.deepEqual(calls.map(c => [c.id, c.body.paused]), [
+    ['a', true], ['a', false], ['all', true], ['all', false],
+  ])
 })

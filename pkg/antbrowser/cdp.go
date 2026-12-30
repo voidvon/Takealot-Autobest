@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"takealot/pkg/api"
 )
 
 type cdpTarget struct {
@@ -359,7 +360,9 @@ const cdpFetchScript = `(async () => {
  }
 })()`
 
-func evalFetchInPage(ctx context.Context, pageWSURL string, req *http.Request, payload cdpFetchPayload) (*http.Response, error) {
+var errInstanceChanged = errors.New("店铺浏览器实例已变更，已取消请求")
+
+func evalFetchInPage(ctx context.Context, pageWSURL string, req *http.Request, payload cdpFetchPayload, current func() bool) (*http.Response, error) {
 	conn, err := dialCDP(ctx, pageWSURL)
 	if err != nil {
 		return nil, err
@@ -413,6 +416,14 @@ func evalFetchInPage(ctx context.Context, pageWSURL string, req *http.Request, p
 	}
 	if world.ExecutionContextID > 0 {
 		params["contextId"] = world.ExecutionContextID
+	}
+	if err := api.CheckPriceGuard(ctx); err != nil {
+		return nil, err
+	}
+	// The process can exit while a target is being opened. Validate again
+	// on the connected page socket before sending any business request.
+	if !current() {
+		return nil, errInstanceChanged
 	}
 	if err := conn.Call(ctx, "Runtime.evaluate", params, &evalResp); err != nil {
 		return nil, err

@@ -8,6 +8,7 @@ import { Badge } from '../ui/badge'
 import { Switch } from '../ui/switch'
 import { Dialog, DialogFooter } from '../ui/dialog'
 import { toast } from '../ui/use-toast'
+import { describeStoreProxy, storeEditPatch } from '../antbrowser/storeProxy'
 import { AntBrowserStoreCard } from '../antbrowser/AntBrowserStoreCard'
 import { AntBrowserSettingsPanel } from '../antbrowser/AntBrowserSettingsPanel'
 import {
@@ -131,7 +132,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     if (!editingStore) return
     setSavingStore(true)
     try {
-      const res = await api.updateStore({ ...storeForm, id: editingStore.id })
+      const res = await api.updateStore(storeEditPatch(editingStore, storeForm))
       if (res.success) {
         setIsEditOpen(false)
         await onRefreshStores()
@@ -215,7 +216,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     if (!currentStore) return
     setSavingActive(true)
     try {
-      const res = await api.updateConfig(activeForm)
+      const { targets: _targets, ...settings } = activeForm
+      const { id: _id, ...changes } = storeEditPatch(currentStore, settings)
+      const res = await api.updateConfig(changes)
       if (res.success) {
         await onRefreshStores()
         if (api.signal.aborted) return
@@ -259,7 +262,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <Button variant="ghost" size="sm" onClick={onRefreshStores}><RefreshCw />刷新配置</Button>
             </div>
             <CardDescription>
-              {currentStore.group || '未分组'} · {currentStore.proxy_node_id ? '代理池节点 (sing-box)' : currentStore.proxy_url ? '独立代理' : '直连'}
+              {currentStore.group || '未分组'} · {describeStoreProxy(currentStore).label}
               {currentStore.seller_name && ` · 官方名称 ${currentStore.seller_name}`}
             </CardDescription>
           </CardHeader>

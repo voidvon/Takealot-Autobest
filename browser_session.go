@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"takealot/pkg/account"
+	"takealot/pkg/antbrowser"
 	"takealot/pkg/browsersession"
 	"takealot/pkg/db"
 	"takealot/pkg/engine"
@@ -12,7 +13,7 @@ import (
 )
 
 func (a *App) configureBrowserSessions(root string, database *db.DB, eng *engine.Engine, accountMgr *account.Manager) error {
-	manager, err := browsersession.New(root, browsersession.NewNativeDriver(), eng.SetVerificationRequired)
+	manager, err := browsersession.New(root, browsersession.NewNativeDriver(), a.antBrowser.NativeVerification)
 	if err != nil {
 		return err
 	}
@@ -62,6 +63,23 @@ func (a *App) BrowserSessionStatuses() []browsersession.Status {
 	}
 	return statuses
 }
+
+// Resolve the same endpoint used by Transport.Do before touching the native
+// profile. Disabling the session must remain possible even for a deleted node.
+func (a *App) sessionProxy(store *db.Store) (string, error) {
+	if a.antBrowser == nil {
+		if store.ProxyNodeID != "" {
+			return "", fmt.Errorf("代理池服务未就绪")
+		}
+		return store.ProxyURL, nil
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+	defer cancel()
+	return a.antBrowser.ResolveStoreProxy(ctx, antbrowser.StoreRef{
+		ID: store.ID, ProxyNodeID: store.ProxyNodeID, ProxyURL: store.ProxyURL,
+	})
+}
+
 func (a *App) ConfigureBrowserSession(storeID string, enabled bool) error {
 	store, err := a.browserStore(storeID)
 	if err != nil {
@@ -71,7 +89,14 @@ func (a *App) ConfigureBrowserSession(storeID string, enabled bool) error {
 	if status.IsRunning || status.FollowRunning {
 		return fmt.Errorf("请先停止该店铺任务，再切换请求方式")
 	}
-	return a.browserSessions.Configure(storeID, store.ProxyURL, enabled)
+	if !enabled {
+		return a.browserSessions.Configure(storeID, "", false)
+	}
+	proxy, err := a.sessionProxy(store)
+	if err != nil {
+		return err
+	}
+	return a.browserSessions.Configure(storeID, proxy, true)
 }
 func (a *App) ShowBrowserSession(storeID, origin string, bounds browsersession.Bounds) error {
 	store, err := a.browserStore(storeID)
@@ -81,7 +106,11 @@ func (a *App) ShowBrowserSession(storeID, origin string, bounds browsersession.B
 	if !a.browserSessions.Status(storeID).Enabled {
 		return fmt.Errorf("请先启用持久会话")
 	}
-	return a.browserSessions.Show(storeID, store.ProxyURL, origin, bounds)
+	proxy, err := a.sessionProxy(store)
+	if err != nil {
+		return err
+	}
+	return a.browserSessions.Show(storeID, proxy, origin, bounds)
 }
 func (a *App) HideBrowserSession() error {
 	if a.browserSessions == nil {
@@ -97,7 +126,11 @@ func (a *App) ShowBrowserSessionPanels(storeID string, sellerBounds, publicBound
 	if !a.browserSessions.Status(storeID).Enabled {
 		return fmt.Errorf("请先启用持久会话")
 	}
-	return a.browserSessions.ShowPanels(storeID, store.ProxyURL, sellerBounds, publicBounds)
+	proxy, err := a.sessionProxy(store)
+	if err != nil {
+		return err
+	}
+	return a.browserSessions.ShowPanels(storeID, proxy, sellerBounds, publicBounds)
 }
 func (a *App) ReloadBrowserSession(storeID, origin string) error {
 	store, err := a.browserStore(storeID)
@@ -107,7 +140,11 @@ func (a *App) ReloadBrowserSession(storeID, origin string) error {
 	if !a.browserSessions.Status(storeID).Enabled {
 		return fmt.Errorf("请先启用持久会话")
 	}
-	return a.browserSessions.Reload(storeID, store.ProxyURL, origin)
+	proxy, err := a.sessionProxy(store)
+	if err != nil {
+		return err
+	}
+	return a.browserSessions.Reload(storeID, proxy, origin)
 }
 func (a *App) CheckBrowserSession(storeID string) error {
 	store, err := a.browserStore(storeID)
@@ -117,7 +154,11 @@ func (a *App) CheckBrowserSession(storeID string) error {
 	if !a.browserSessions.Status(storeID).Enabled {
 		return fmt.Errorf("请先启用持久会话")
 	}
+	proxy, err := a.sessionProxy(store)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(a.ctx, 65*time.Second)
 	defer cancel()
-	return a.browserSessions.Check(ctx, storeID, store.ProxyURL, store.Authorization)
+	return a.browserSessions.Check(ctx, storeID, proxy, store.Authorization)
 }

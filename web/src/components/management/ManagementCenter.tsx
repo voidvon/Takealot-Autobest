@@ -189,7 +189,13 @@ export function ManagementCenter({
 
     setUpdatingProxyStoreId(store.id)
     try {
-      await api.updateStore(patch)
+      await api.updateStore({
+        ...patch,
+        expected_proxy: {
+          proxy_node_id: store.proxy_node_id ?? '',
+          has_manual_proxy: !!store.has_manual_proxy,
+        },
+      })
       setIPChecks(prev => {
         if (!prev[store.id]) return prev
         const next = { ...prev }

@@ -116,6 +116,16 @@ func (e *embeddedRuntime) get(storeID string) *embeddedInstance {
 	return e.instances[storeID]
 }
 
+// Each launch owns a distinct instance, even when the OS recycles the port.
+func (e *embeddedRuntime) current(storeID string, inst *embeddedInstance, port int) bool {
+	if inst == nil || port <= 0 || e.get(storeID) != inst {
+		return false
+	}
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	return inst.storeID == storeID && inst.running && inst.debugPort == port
+}
+
 func (e *embeddedRuntime) snapshot(stores []StoreRef, kernel KernelStatus, labeler ProxyLabelerFunc) StatusSnapshot {
 	snap := StatusSnapshot{
 		Connected: kernel.Installed,
@@ -342,6 +352,8 @@ func (e *embeddedRuntime) stop(storeID string) error {
 	inst.mu.Lock()
 	cmd := inst.cmd
 	running := inst.running
+	inst.running = false
+	inst.debugPort = 0
 	exited := inst.exited
 	bridge := inst.bridge
 	inst.bridge = nil

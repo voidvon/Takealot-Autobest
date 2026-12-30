@@ -183,6 +183,11 @@ export interface Store {
   status?: EngineStatus
 }
 
+export type StorePatch = Partial<Store> & {
+  id: string
+  expected_proxy?: { proxy_node_id: string; proxy_url?: string; has_manual_proxy: boolean }
+}
+
 export type AntBrowserLaunchTarget = 'default' | 'both' | 'workspace' | 'seller' | 'check'
 
 export interface AntBrowserKernelStatus {
@@ -355,11 +360,15 @@ export interface LogEntry {
   store_name?: string
 }
 
-export interface TargetConfig {
+export interface TargetSnapshot {
   selected: boolean
   min_price: number
   max_price: number
+}
+
+export interface TargetConfig extends TargetSnapshot {
   store_id?: string
+  expected?: TargetSnapshot
 }
 
 export interface VariantPriceConfig {

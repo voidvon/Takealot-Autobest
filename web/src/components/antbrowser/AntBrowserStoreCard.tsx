@@ -7,6 +7,7 @@ import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui/card'
 import { toast } from '../ui/use-toast'
+import { describeStoreProxy } from './storeProxy'
 
 interface AntBrowserStoreCardProps {
   store: Store
@@ -34,11 +35,13 @@ export function AntBrowserStoreCard({ store, onRefreshStores }: AntBrowserStoreC
   useEffect(() => {
     const controller = new AbortController()
     setLoading(true)
+    setSnapshot(null)
     refreshStatus(controller.signal)
     return () => controller.abort()
-  }, [refreshStatus])
+  }, [refreshStatus, store.id, store.proxy_node_id, store.proxy_url])
 
   const storeStatus = snapshot?.stores?.[store.id]
+  const proxy = describeStoreProxy(store, storeStatus?.proxy_mode_label)
   const connected = snapshot?.connected ?? false
   const running = storeStatus?.running ?? false
   const profileId = storeStatus?.profile_id || store.ant_profile_id || ''
@@ -152,14 +155,10 @@ export function AntBrowserStoreCard({ store, onRefreshStores }: AntBrowserStoreC
               {launchCode && (
                 <Badge variant="outline" className="font-mono text-[11px]">{launchCode}</Badge>
               )}
-              {storeStatus?.proxy_mode_label && (
-                <Badge variant="secondary" className="text-[11px]">代理：{storeStatus.proxy_mode_label}</Badge>
-              )}
+              <Badge variant="secondary" className="text-[11px]">代理：{proxy.label}</Badge>
             </div>
             <p className="text-[11px] text-muted-foreground">
-              {store.proxy_url
-                ? '启动与跟价抓价均会自动走本店铺已配置的独立代理出口。'
-                : '本店铺未配置独立代理，当前默认直连。'}
+              {proxy.description}
             </p>
             {storeStatus?.last_error && (
               <p className="text-[11px] text-destructive">最近异常：{storeStatus.last_error}</p>

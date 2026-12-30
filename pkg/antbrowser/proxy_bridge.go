@@ -3,6 +3,7 @@ package antbrowser
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -21,11 +22,12 @@ import (
 // that forwards traffic through an authenticated upstream HTTP/HTTPS/SOCKS5
 // proxy (since Chromium's --proxy-server flag does not support credentials).
 type proxyBridge struct {
-	upstream *url.URL
-	listener net.Listener
-	server   *http.Server
-	closeMu  sync.Mutex
-	closed   bool
+	upstream  *url.URL
+	tlsConfig *tls.Config
+	listener  net.Listener
+	server    *http.Server
+	closeMu   sync.Mutex
+	closed    bool
 }
 
 func resolveChromiumProxy(rawProxy string) (proxyServerArg string, bridge *proxyBridge, err error) {
@@ -128,7 +130,7 @@ func (b *proxyBridge) handleConnect(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(upstreamConn, clientConn)
-		if tc, ok := upstreamConn.(*net.TCPConn); ok {
+		if tc, ok := upstreamConn.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
@@ -185,7 +187,7 @@ func (b *proxyBridge) dialUpstreamTarget(ctx context.Context, targetAddr string)
 				Password: pass,
 			}
 		}
-		dialer, err := proxy.SOCKS5("tcp", b.upstream.Host, auth, &net.Dialer{Timeout: 15 * time.Second})
+		dialer, err := proxy.SOCKS5("tcp", upstreamAddress(b.upstream), auth, &net.Dialer{Timeout: 15 * time.Second})
 		if err != nil {
 			return nil, err
 		}
@@ -196,7 +198,16 @@ func (b *proxyBridge) dialUpstreamTarget(ctx context.Context, targetAddr string)
 
 	case "http", "https":
 		dialer := &net.Dialer{Timeout: 15 * time.Second}
-		conn, err := dialer.DialContext(ctx, "tcp", b.upstream.Host)
+		addr := upstreamAddress(b.upstream)
+		var conn net.Conn
+		var err error
+		if scheme == "https" {
+			// tls.Dialer verifies the upstream hostname before sending CONNECT.
+			td := &tls.Dialer{NetDialer: dialer, Config: b.tlsConfig}
+			conn, err = td.DialContext(ctx, "tcp", addr)
+		} else {
+			conn, err = dialer.DialContext(ctx, "tcp", addr)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -232,4 +243,19 @@ func (b *proxyBridge) dialUpstreamTarget(ctx context.Context, targetAddr string)
 	default:
 		return nil, errors.New("不支持的代理协议")
 	}
+}
+
+func upstreamAddress(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		switch u.Scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			port = "1080"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }

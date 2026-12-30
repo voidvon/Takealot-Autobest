@@ -153,10 +153,11 @@ export default function Workspace({
     ++statusRequest.current
     try {
       if (batch) {
-        const res = await api.batchReprice(action)
+        const res = await api.batchReprice(action, !status.is_paused)
         toast.info('批量巡检操作结果', res.results.join('\n') || '没有可操作的店铺')
       } else {
-        const res = await { start: api.startReprice, pause: api.pauseReprice, stop: api.stopReprice }[action]()
+        const res = await (action === 'pause' ? api.pauseReprice(!status.is_paused)
+          : action === 'start' ? api.startReprice() : api.stopReprice())
         if (!res.success) toast.error('巡检操作失败', res.message)
       }
       await Promise.all([refreshStatus(), refreshList()])

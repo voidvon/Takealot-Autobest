@@ -1,6 +1,7 @@
 import type {
   SystemConfig,
   Store,
+  StorePatch,
   StoreSummary,
   OfferViewModel,
   EngineStatus,
@@ -17,6 +18,7 @@ import type {
   FollowPreviewError,
   VariantPriceConfig,
   TargetConfig,
+  TargetSnapshot,
   AccountStatus,
   UpdateInfo,
   UpdateProgress,
@@ -76,7 +78,7 @@ async function send<T>(url: string, options?: RequestInit, storeId?: string): Pr
 
 function storeActions(request: typeof send) {
   return {
-    updateStore: (store: Partial<Store> & { id: string }) =>
+    updateStore: (store: StorePatch) =>
       request<{ success: boolean; store: StoreSummary }>('/api/stores', {
         method: 'PUT',
         body: JSON.stringify(store),
@@ -232,15 +234,30 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
   }
   const read = <T>(url: string) => send<T>(url, { signal }, storeId)
 
+  // A TSIN/PLID may also be present in another store in the overview.
+  function savedTargets(rows: OfferViewModel[]) {
+    const byKey = new Map<string, TargetSnapshot>()
+    for (const { store_id, key, selected, min_price, max_price } of rows) {
+      byKey.set(JSON.stringify([rowStore(store_id), key]), { selected, min_price, max_price })
+    }
+    return (id: string, key: string) => {
+      const saved = byKey.get(JSON.stringify([id, key]))
+      if (!saved) throw new Error('缺少该规格的原始配置，请刷新列表后重试')
+      return saved
+    }
+  }
+
   return {
     storeId,
     overview,
     signal,
     ...storeActions(request),
-    batchReprice: (action: 'start' | 'stop' | 'pause') =>
-      send<{ success: boolean; results: string[] }>(`/api/reprice/${action}_all`, { method: 'POST', signal }, 'all'),
+    batchReprice: (action: 'start' | 'stop' | 'pause', paused = true) =>
+      send<{ success: boolean; results: string[] }>(`/api/reprice/${action}_all`, {
+        method: 'POST', signal, body: action === 'pause' ? JSON.stringify({ paused }) : undefined,
+      }, 'all'),
     getConfig: () => request<SystemConfig>('/api/config'),
-    updateConfig: (config: SystemConfig) =>
+    updateConfig: (config: Partial<SystemConfig>) =>
       request<{ success: boolean; message: string }>('/api/config', {
         method: 'POST',
         body: JSON.stringify(config),
@@ -255,7 +272,8 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
       read<{ success: boolean; total: number; offers: OfferViewModel[]; source?: string }>(
         sync ? '/api/offers?sync=true' : '/api/offers'
       ),
-    saveTargets: (offers: OfferViewModel[]) => {
+    saveTargets: (offers: OfferViewModel[], baseline: OfferViewModel[]) => {
+      const previous = savedTargets(baseline)
       const stores: Record<string, Record<string, TargetConfig>> = Object.create(null)
       for (const offer of offers) {
         const id = rowStore(offer.store_id)
@@ -265,6 +283,7 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
           min_price: offer.min_price || 0,
           max_price: offer.max_price || 0,
           store_id: id,
+          expected: previous(id, offer.key),
         }
       }
       return send<{ success: boolean; message: string }>(overview ? '/api/targets/batch' : '/api/targets', {
@@ -273,14 +292,19 @@ export function createWorkspaceApi(storeId: string, signal: AbortSignal) {
         body: JSON.stringify(overview ? { stores } : stores[storeId] ?? {}),
       }, storeId)
     },
-    saveVariantPrices: (items: VariantPriceConfig[], owner: string) =>
-      send<{ success: boolean; message: string }>('/api/targets/prices', {
+    saveVariantPrices: (items: VariantPriceConfig[], owner: string, baseline: OfferViewModel[]) => {
+      const id = rowStore(owner)
+      const previous = savedTargets(baseline)
+      return send<{ success: boolean; message: string }>('/api/targets/prices', {
         method: 'POST',
         signal,
-        body: JSON.stringify({ items }),
-      }, rowStore(owner)),
+        body: JSON.stringify({ items: items.map(item => ({ ...item, expected: previous(id, item.key) })) }),
+      }, id)
+    },
     startReprice: () => request<{ success: boolean; message: string }>('/api/reprice/start', { method: 'POST' }),
-    pauseReprice: () => request<{ success: boolean; message: string }>('/api/reprice/pause', { method: 'POST' }),
+    pauseReprice: (paused = true) => request<{ success: boolean; message: string }>('/api/reprice/pause', {
+      method: 'POST', body: JSON.stringify({ paused }),
+    }),
     stopReprice: () => request<{ success: boolean; message: string }>('/api/reprice/stop', { method: 'POST' }),
     getRepriceStatus: () => read<EngineStatus>('/api/reprice/status'),
 

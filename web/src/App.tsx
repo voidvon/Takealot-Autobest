@@ -15,7 +15,7 @@ const Workspace = lazy(() => import('./Workspace'))
 
 export function App() {
   const [route, setRoute] = useState(() => workspaceRoute(window.location.hash))
-  const [version, setVersion] = useState('0.2.2')
+  const [version, setVersion] = useState('0.2.4')
   const [stores, setStores] = useState<StoreSummary[] | null>(null)
   const [listError, setListError] = useState('')
   const [editor, setEditor] = useState<StoreSummary | 'create' | null>(null)
